@@ -1,6 +1,7 @@
 import { Text, TuiAltScreen, TuiMainScreen } from '@moonshot-ai/pi-tui';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { FollowUpBehavior, SubmitKey } from '#/tui/config';
 import { CTRL_C_HINT, DOUBLE_ESC_WINDOW_MS } from '#/tui/constant/kimi-tui';
 import {
   EditorKeyboardController,
@@ -20,12 +21,15 @@ interface Harness {
   readonly btwCancelRunning: ReturnType<typeof vi.fn>;
   readonly btwCloseOrCancel: ReturnType<typeof vi.fn>;
   readonly footerHint: ReturnType<typeof vi.fn>;
-  readonly stop: ReturnType<typeof vi.fn>;
+  readonly requestExit: ReturnType<typeof vi.fn>;
   readonly survey: {
     readonly handlePreInput: ReturnType<typeof vi.fn<(data: string) => boolean>>;
     readonly handleSubmit: ReturnType<typeof vi.fn<(text: string) => boolean>>;
     readonly handleEditorChange: ReturnType<typeof vi.fn<(text: string) => void>>;
     readonly notifyDisplaced: ReturnType<typeof vi.fn<() => void>>;
+  };
+  readonly prediction: {
+    readonly handlePreInput: ReturnType<typeof vi.fn<(data: string) => boolean>>;
   };
 }
 
@@ -37,6 +41,7 @@ function createHarness(
     setInputMode: vi.fn() as unknown as (...args: never[]) => unknown,
     getText: vi.fn(() => '') as unknown as (...args: never[]) => unknown,
     setText: vi.fn() as unknown as (...args: never[]) => unknown,
+    submitKey: 'enter' as unknown as (...args: never[]) => unknown,
   };
   const openUndoSelector = vi.fn();
   const cancelRunningShellCommand = vi.fn();
@@ -44,12 +49,17 @@ function createHarness(
   const btwCancelRunning = vi.fn(() => false);
   const btwCloseOrCancel = vi.fn(() => false);
   const footerHint = vi.fn();
-  const stop = vi.fn();
+  const requestExit = vi.fn(async () => {});
   const survey = {
     handlePreInput: vi.fn<(data: string) => boolean>(() => false),
     handleSubmit: vi.fn<(text: string) => boolean>(() => false),
     handleEditorChange: vi.fn<(text: string) => void>(() => {}),
     notifyDisplaced: vi.fn<() => void>(() => {}),
+  };
+  const prediction = {
+    handlePreInput: vi.fn<(data: string) => boolean>(() => false),
+    handleSubmit: vi.fn<(text: string) => void>(() => {}),
+    handleEditorChange: vi.fn<(text: string) => void>(() => {}),
   };
   const session = { cancel: vi.fn(async () => {}), cancelCompaction };
 
@@ -63,11 +73,12 @@ function createHarness(
         editorCommand: null,
       },
       footer: { setTransientHint: footerHint },
-      ui: options.ui ?? { requestRender: vi.fn() },
+      ui: options.ui ?? { mode: 'regular' as const, requestRender: vi.fn() },
     },
     session,
     btwPanelController: { cancelRunning: btwCancelRunning, closeOrCancel: btwCloseOrCancel },
     surveyController: survey,
+    promptPredictionController: prediction,
     openUndoSelector,
     cancelRunningShellCommand,
     updateEditorBorderHighlight: vi.fn(),
@@ -76,7 +87,7 @@ function createHarness(
     track: vi.fn(),
     openExternalEditor: vi.fn(),
     showError: vi.fn(),
-    stop,
+    requestExit,
   } as unknown as EditorKeyboardHost;
 
   const controller = new EditorKeyboardController(
@@ -95,8 +106,9 @@ function createHarness(
     btwCancelRunning,
     btwCloseOrCancel,
     footerHint,
-    stop,
+    requestExit,
     survey,
+    prediction,
   };
 }
 
@@ -133,22 +145,16 @@ describe('EditorKeyboardController double-Esc undo', () => {
     vi.useRealTimers();
   });
 
-  it('opens the undo selector when Esc is pressed twice within the window while idle', () => {
-    const { editor, openUndoSelector } = createHarness();
+  it('opens the undo selector only for two Esc presses within the window while idle', () => {
+    const single = createHarness();
+    pressEscape(single.editor);
+    expect(single.openUndoSelector).not.toHaveBeenCalled();
 
+    const { editor, openUndoSelector } = createHarness();
     pressEscape(editor);
     expect(openUndoSelector).not.toHaveBeenCalled();
-
     pressEscape(editor);
     expect(openUndoSelector).toHaveBeenCalledOnce();
-  });
-
-  it('does nothing for a single Esc while idle', () => {
-    const { editor, openUndoSelector } = createHarness();
-
-    pressEscape(editor);
-
-    expect(openUndoSelector).not.toHaveBeenCalled();
   });
 
   it('does not trigger when the second Esc arrives after the window expires', () => {
@@ -252,7 +258,7 @@ describe('EditorKeyboardController btw panel priority', () => {
 
 describe('EditorKeyboardController disposal', () => {
   it('consumes every key after dispose so shutdown feedback is not clobbered', () => {
-    const { editor, controller, footerHint, stop } = createHarness();
+    const { editor, controller, footerHint, requestExit } = createHarness();
 
     pressCtrlC(editor);
     expect(footerHint).toHaveBeenCalledWith(CTRL_C_HINT);
@@ -266,8 +272,30 @@ describe('EditorKeyboardController disposal', () => {
     expect((onPreInput as (data: string) => boolean)('\u001B')).toBe(true);
     expect((onPreInput as (data: string) => boolean)('a')).toBe(true);
 
-    expect(stop).not.toHaveBeenCalled();
+    expect(requestExit).not.toHaveBeenCalled();
     expect(footerHint).not.toHaveBeenCalled();
+  });
+});
+
+describe('EditorKeyboardController exit shortcuts', () => {
+  it('asks the host to exit on the second Ctrl+C while idle', () => {
+    const { editor, requestExit } = createHarness();
+
+    pressCtrlC(editor);
+    expect(requestExit).not.toHaveBeenCalled();
+    pressCtrlC(editor);
+
+    expect(requestExit).toHaveBeenCalledOnce();
+  });
+
+  it('asks the host to exit on the second Ctrl+D', () => {
+    const { editor, requestExit } = createHarness();
+
+    pressCtrlD(editor);
+    expect(requestExit).not.toHaveBeenCalled();
+    pressCtrlD(editor);
+
+    expect(requestExit).toHaveBeenCalledOnce();
   });
 });
 
@@ -318,9 +346,6 @@ describe('EditorKeyboardController shell history recall', () => {
     const [filter] = setHistoryFilter.mock.calls[0] as [(entry: string) => boolean];
     const save = editor['onHistoryDraftSave'] as unknown as () => unknown;
 
-    // Enter browse from prompt mode, then simulate landing on a shell entry
-    // (which flips inputMode to bash). The filter should stay locked to prompt
-    // and keep allowing plain entries.
     (editor as unknown as { inputMode: string }).inputMode = 'prompt';
     save();
     (editor as unknown as { inputMode: string }).inputMode = 'bash';
@@ -397,7 +422,6 @@ describe('EditorKeyboardController input changes', () => {
     installExpandedText(editor, expanded);
     const onChange = editor['onChange'] as unknown as (text: string) => void;
 
-    // The visible text only holds the collapsed paste marker.
     onChange('/goal [paste #1 +4000 chars]');
 
     expect(host.updateGoalLengthWarning).toHaveBeenCalledWith(expanded);
@@ -421,7 +445,6 @@ describe('EditorKeyboardController input changes', () => {
     const getExpandedText = installExpandedText(editor, expanded);
     const onChange = editor['onChange'] as unknown as (text: string) => void;
 
-    // Visible text is `/go[paste #1 …]`; the paste completes the command.
     onChange('/go[paste #1 +3999 chars]');
 
     expect(getExpandedText).toHaveBeenCalled();
@@ -466,13 +489,16 @@ describe('EditorKeyboardController input changes', () => {
 });
 
 describe('EditorKeyboardController Shift-Tab plan toggle', () => {
-  function createShiftTabHarness(options: { sessionless?: boolean } = {}) {
+  function createShiftTabHarness(
+    options: { sessionless?: boolean; worktreeCreationBusy?: boolean } = {},
+  ) {
     const editor: Record<string, ((...args: never[]) => unknown) | undefined> = {
       setHistoryFilter: vi.fn() as unknown as (...args: never[]) => unknown,
     };
     const handlePlanToggle = vi.fn();
     const track = vi.fn();
     const showError = vi.fn();
+    const showStatus = vi.fn();
     const ensureSession = vi.fn(async (): Promise<{ id: string } | undefined> => ({ id: 'ses-lazy' }));
     const host = {
       state: {
@@ -480,19 +506,22 @@ describe('EditorKeyboardController Shift-Tab plan toggle', () => {
         activeDialog: null,
         appState: { streamingPhase: 'idle', isCompacting: false, planMode: false },
         footer: { setTransientHint: vi.fn() },
-        ui: { requestRender: vi.fn() },
+        ui: { mode: 'regular' as const, requestRender: vi.fn() },
       },
       session: options.sessionless ? undefined : { cancel: vi.fn(async () => {}) },
+      worktreeCreation:
+        options.worktreeCreationBusy === true ? { busy: true, cancel: vi.fn() } : undefined,
       ensureSession,
       handlePlanToggle,
       track,
       showError,
+      showStatus,
       btwPanelController: { cancelRunning: vi.fn(), closeOrCancel: vi.fn() },
     } as unknown as EditorKeyboardHost;
 
     new EditorKeyboardController(host, undefined as unknown as ImageAttachmentStore).install();
     const onShiftTab = editor['onShiftTab'] as unknown as () => void;
-    return { onShiftTab, handlePlanToggle, track, showError, ensureSession };
+    return { onShiftTab, handlePlanToggle, track, showError, showStatus, ensureSession };
   }
 
   it('toggles plan mode directly with an active session', () => {
@@ -530,6 +559,19 @@ describe('EditorKeyboardController Shift-Tab plan toggle', () => {
 
     expect(handlePlanToggle).not.toHaveBeenCalled();
   });
+
+  it('ignores Shift+Tab while a worktree is being created', () => {
+    const { onShiftTab, ensureSession, handlePlanToggle, showStatus } = createShiftTabHarness({
+      sessionless: true,
+      worktreeCreationBusy: true,
+    });
+
+    onShiftTab();
+
+    expect(ensureSession).not.toHaveBeenCalled();
+    expect(handlePlanToggle).not.toHaveBeenCalled();
+    expect(showStatus).toHaveBeenCalledWith('Wait for the worktree to finish setting up.');
+  });
 });
 
 describe('EditorKeyboardController Ctrl-S steering', () => {
@@ -558,7 +600,7 @@ describe('EditorKeyboardController Ctrl-S steering', () => {
         queuedMessages: options.queued,
         appState: { streamingPhase: 'waiting', isCompacting: false, model: 'k2' },
         footer: { setTransientHint: vi.fn() },
-        ui: { requestRender: vi.fn() },
+        ui: { mode: 'regular' as const, requestRender: vi.fn() },
       },
       session: { id: 's1' },
       skillCommandMap: options.skillCommandMap ?? new Map(),
@@ -698,6 +740,45 @@ describe('EditorKeyboardController Ctrl-S steering', () => {
 
 });
 
+describe('EditorKeyboardController follow-up delivery', () => {
+  const submitWith = (
+    harness: Harness,
+    followUpBehavior: FollowUpBehavior | undefined,
+    submitKey: SubmitKey,
+  ): void => {
+    (harness.host.state.appState as { followUpBehavior?: FollowUpBehavior }).followUpBehavior = followUpBehavior;
+    (harness.editor as Record<string, unknown>)['submitKey'] = submitKey;
+    (harness.editor['onSubmit'] as unknown as (text: string) => void)('hello');
+  };
+
+  it.each([
+    [undefined, 'enter', 'default'],
+    [undefined, 'mod-enter', 'steer-draft'],
+    [undefined, 'ctrl-q', 'queue'],
+    ['queue', 'enter', 'default'],
+    ['queue', 'mod-enter', 'steer-draft'],
+    ['queue', 'ctrl-q', 'queue'],
+    ['steer', 'enter', 'steer-draft'],
+    ['steer', 'mod-enter', 'queue'],
+    ['steer', 'ctrl-q', 'queue'],
+  ] as const)('with follow_up_behavior %s, %s delivers %s', (followUpBehavior, submitKey, delivery) => {
+    const harness = createHarness({ streamingPhase: 'waiting' });
+
+    submitWith(harness, followUpBehavior, submitKey);
+
+    expect(harness.host.handleUserInput).toHaveBeenCalledExactlyOnceWith('hello', delivery);
+  });
+
+  it.each(['enter', 'mod-enter', 'ctrl-q'] as const)('lets the survey intercept a %s submit first', (submitKey) => {
+    const harness = createHarness({ streamingPhase: 'waiting' });
+    harness.survey.handleSubmit.mockReturnValueOnce(true);
+
+    submitWith(harness, 'steer', submitKey);
+
+    expect(harness.host.handleUserInput).not.toHaveBeenCalled();
+  });
+});
+
 describe('EditorKeyboardController survey wiring', () => {
   it('clears the pending undo-escape sequence only when the survey consumes Escape', () => {
     const { editor, openUndoSelector, survey } = createHarness();
@@ -722,19 +803,21 @@ describe('EditorKeyboardController survey wiring', () => {
     onPreInput('\u001B');
     pressCtrlD(editor);
 
-    expect(host.stop).not.toHaveBeenCalled();
+    expect(host.requestExit).not.toHaveBeenCalled();
   });
 
   it('routes raw keys to the survey pre-input hook first', () => {
-    const { editor, survey } = createHarness();
+    const { editor, survey, prediction } = createHarness();
     const onPreInput = editor['onPreInput'] as unknown as (data: string) => boolean;
 
     survey.handlePreInput.mockReturnValueOnce(true);
     expect(onPreInput('\u001B[D')).toBe(true);
     expect(survey.handlePreInput).toHaveBeenCalledWith('\u001B[D');
+    expect(prediction.handlePreInput).not.toHaveBeenCalled();
 
     survey.handlePreInput.mockReturnValueOnce(false);
     expect(onPreInput('x')).toBe(false);
+    expect(prediction.handlePreInput).toHaveBeenCalledWith('x');
   });
 
   it('forwards editor text changes to the survey', () => {
@@ -764,7 +847,7 @@ describe('EditorKeyboardController survey wiring', () => {
     survey.handleSubmit.mockReturnValueOnce(false);
     onSubmit('hello');
 
-    expect(host.handleUserInput).toHaveBeenCalledWith('hello');
+    expect(host.handleUserInput).toHaveBeenCalledWith('hello', 'default');
   });
 
   it('displaces the survey when the external editor opens', () => {
@@ -880,7 +963,7 @@ describe('EditorKeyboardController fullscreen selection copy', () => {
     expect(harness.footerHint).toHaveBeenLastCalledWith(null);
     onCtrlC();
 
-    expect(harness.stop).not.toHaveBeenCalled();
+    expect(harness.requestExit).not.toHaveBeenCalled();
     ui.stop();
   });
 

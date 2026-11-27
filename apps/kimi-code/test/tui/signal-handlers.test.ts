@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { setExperimentalFeatures } from '#/tui/commands/experimental-flags';
 import { KimiTUI, type KimiTUIStartupInput, type TUIState } from '#/tui/kimi-tui';
 
 interface SignalDriver {
@@ -52,6 +53,7 @@ function makeHarness() {
     setTelemetryContext: vi.fn(),
     getWorkspaceTrustInfo: vi.fn(async () => ({
       trusted: true,
+      projectRoot: '/tmp/proj-signals',
       gatedMcpServers: [],
       gatedAdditionalDirs: [], additionalDirSources: [], warnings: [],
       instructionSources: { agentsMdPaths: [], skills: [], agentProfiles: [], paths: [] },
@@ -71,10 +73,6 @@ function makeDriver(): { driver: SignalDriver; tui: KimiTUI } {
   return { driver, tui };
 }
 
-// Capture handlers via process.prependListener spy so we can invoke them
-// directly without going through `process.emit`. Routing through emit also
-// fires unrelated listeners that vitest installs on its worker process, and
-// those listeners exit the worker.
 interface CapturedHandlers {
   signalHandlers: Map<NodeJS.Signals, (...args: unknown[]) => void>;
   stdoutErrorHandler?: (error: Error) => void;
@@ -84,12 +82,10 @@ interface CapturedHandlers {
 
 function captureHandlers(driver: SignalDriver): CapturedHandlers {
   const signalHandlers = new Map<NodeJS.Signals, (...args: unknown[]) => void>();
-  // The Node typings give `process.prependListener` a long list of overloads
-  // (one per signal). We bypass that by typing the spy through `unknown`.
   const prependSpy = vi.spyOn(process, 'prependListener');
   (prependSpy as unknown as { mockImplementation: (fn: unknown) => unknown }).mockImplementation(
     (event: string | symbol, listener: (...args: unknown[]) => void): NodeJS.Process => {
-      if (event === 'SIGTERM' || event === 'SIGHUP') {
+      if (event === 'SIGTERM' || event === 'SIGHUP' || event === 'SIGCONT') {
         signalHandlers.set(event, listener);
       }
       return process;
@@ -159,22 +155,22 @@ describe('KimiTUI signal handlers', () => {
     expect(exitSpy).toHaveBeenCalledWith(129);
   });
 
-  it('registers SIGTERM and SIGHUP on POSIX, only SIGTERM on Windows', () => {
-    // POSIX
+  it('registers SIGTERM, SIGHUP, and SIGCONT on POSIX, only SIGTERM on Windows', () => {
     Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
     const posix = makeDriver();
     const posixCaptured = captureHandlers(posix.driver);
     expect(posixCaptured.signalHandlers.has('SIGTERM')).toBe(true);
     expect(posixCaptured.signalHandlers.has('SIGHUP')).toBe(true);
+    expect(posixCaptured.signalHandlers.has('SIGCONT')).toBe(true);
     posixCaptured.restore();
     posix.driver.unregisterSignalHandlers();
 
-    // Windows
     Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
     const win = makeDriver();
     const winCaptured = captureHandlers(win.driver);
     expect(winCaptured.signalHandlers.has('SIGTERM')).toBe(true);
     expect(winCaptured.signalHandlers.has('SIGHUP')).toBe(false);
+    expect(winCaptured.signalHandlers.has('SIGCONT')).toBe(false);
     winCaptured.restore();
     win.driver.unregisterSignalHandlers();
   });
@@ -207,12 +203,9 @@ describe('KimiTUI signal handlers', () => {
     expect(sigterm).toBeDefined();
     sigterm?.();
 
-    // Allow the rejected stop() promise to settle so the .catch() chain runs.
     await Promise.resolve();
     await Promise.resolve();
 
-    // 143 = 128 + SIGTERM(15). Supervisors key off this to detect signal-driven
-    // exits; we must not collapse it to the SIGHUP code (129) or to 0.
     expect(stopSpy).toHaveBeenCalledWith(143);
     expect(exitSpy).toHaveBeenCalledWith(143);
     expect(exitSpy).not.toHaveBeenCalledWith(129);
@@ -226,9 +219,6 @@ describe('KimiTUI signal handlers', () => {
   it('SIGTERM handler routes through stop(143) and forces exit 143 on success', async () => {
     Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
     const { driver, tui } = makeDriver();
-    // `stop()` resolving without exiting models the defensive fallback path
-    // where `onExit` was not wired up. The handler must still exit 143 so
-    // supervisors see signal termination.
     const stopSpy = vi.spyOn(tui, 'stop').mockResolvedValue(undefined);
     const captured = captureHandlers(driver);
 
@@ -243,6 +233,36 @@ describe('KimiTUI signal handlers', () => {
     expect(exitSpy).toHaveBeenCalledWith(143);
     expect(exitSpy).not.toHaveBeenCalledWith(0);
 
+    stopSpy.mockRestore();
+    captured.restore();
+    driver.unregisterSignalHandlers();
+  });
+
+  it('SIGTERM stops without asking about the Kimi worktree it runs in', async () => {
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    setExperimentalFeatures([{ id: 'worktree', enabled: true }]);
+    const harness = { ...makeHarness(), inspectWorktreeRemoval: vi.fn(), removeWorktree: vi.fn() };
+    const tui = new KimiTUI(harness as never, {
+      ...makeStartupInput(),
+      workDir: '/tmp/wt-signals',
+      projectRoot: '/tmp/proj-signals',
+      isGitRepo: true,
+      worktree: { root: '/tmp/wt-signals', name: 'wt', repoRoot: '/tmp/proj-signals' },
+    });
+    const driver = tui as unknown as SignalDriver;
+    const stopSpy = vi.spyOn(tui, 'stop').mockResolvedValue(undefined);
+    const captured = captureHandlers(driver);
+
+    captured.signalHandlers.get('SIGTERM')?.();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(stopSpy).toHaveBeenCalledWith(143);
+    expect(harness.inspectWorktreeRemoval).not.toHaveBeenCalled();
+    expect(harness.removeWorktree).not.toHaveBeenCalled();
+    expect(tui.worktreeExit.outcome).toBeUndefined();
+
+    setExperimentalFeatures([]);
     stopSpy.mockRestore();
     captured.restore();
     driver.unregisterSignalHandlers();
@@ -300,7 +320,6 @@ describe('KimiTUI signal handlers', () => {
 
   it('stop() unregisters previously-installed signal handlers', async () => {
     const { driver, tui } = makeDriver();
-    // Suppress real stop work for this test — focus on the cleanup contract.
     vi.spyOn(tui, 'stop').mockImplementation(async () => {
       (tui as unknown as SignalDriver).unregisterSignalHandlers();
     });
@@ -335,14 +354,9 @@ describe('KimiTUI signal handlers', () => {
 
   it('start() unregisters signal handlers when initialization throws', async () => {
     const { tui } = makeDriver();
-    // Force the very first awaited call inside start() to reject. We don't
-    // care which method blows up — only that the failure surfaces and any
-    // listeners we installed up front get cleaned up before the throw escapes.
     vi.spyOn(tui as unknown as { initMainTui(): Promise<boolean> }, 'initMainTui').mockRejectedValue(
       new Error('init boom'),
     );
-    // Stub state.ui.stop so the failure-path cleanup does not touch the real
-    // event loop.
     vi.spyOn(
       (tui as unknown as { state: { ui: { stop(): void } } }).state.ui,
       'stop',
@@ -350,6 +364,7 @@ describe('KimiTUI signal handlers', () => {
 
     const beforeSigterm = process.listenerCount('SIGTERM');
     const beforeSighup = process.listenerCount('SIGHUP');
+    const beforeSigcont = process.listenerCount('SIGCONT');
     const beforeStdout = process.stdout.listenerCount('error');
     const beforeStderr = process.stderr.listenerCount('error');
 
@@ -357,7 +372,147 @@ describe('KimiTUI signal handlers', () => {
 
     expect(process.listenerCount('SIGTERM')).toBe(beforeSigterm);
     expect(process.listenerCount('SIGHUP')).toBe(beforeSighup);
+    expect(process.listenerCount('SIGCONT')).toBe(beforeSigcont);
     expect(process.stdout.listenerCount('error')).toBe(beforeStdout);
     expect(process.stderr.listenerCount('error')).toBe(beforeStderr);
+  });
+
+  it('republishes OSC 7577 on SIGCONT unless the external editor is running or shutting down', async () => {
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    const harness = makeHarness();
+    const tui = new KimiTUI(harness as never, {
+      ...makeStartupInput(),
+      programResumeToken: 'sigcont-token',
+    });
+    const driver = tui as unknown as SignalDriver;
+    const writes: string[] = [];
+    vi.spyOn(driver.state.terminal, 'write').mockImplementation((chunk: string) => {
+      writes.push(chunk);
+    });
+    vi.spyOn(driver.state.terminal, 'drainInput').mockResolvedValue(undefined);
+    vi.spyOn(driver.state.ui, 'stop').mockImplementation(() => {});
+    vi.spyOn(driver.state.ui, 'requestRender').mockImplementation(() => {});
+
+    tui.setAppState({ sessionId: 'ses-sigcont' });
+    tui.appendTranscriptEntry({
+      id: 'entry-1',
+      kind: 'user',
+      renderMode: 'plain',
+      content: 'hello',
+    });
+    const oscWrites = () => writes.filter((item) => item.startsWith('\u001B]7577;'));
+    expect(oscWrites()).toHaveLength(1);
+
+    const captured = captureHandlers(driver);
+    const sigcont = captured.signalHandlers.get('SIGCONT');
+    expect(sigcont).toBeDefined();
+
+    sigcont?.();
+    expect(oscWrites()).toHaveLength(2);
+    expect(oscWrites()[1]).toContain(':argv=');
+
+    tui.setExternalEditorRunning(true);
+    sigcont?.();
+    expect(oscWrites()).toHaveLength(2);
+
+    tui.setExternalEditorRunning(false);
+    expect(oscWrites()).toHaveLength(3);
+
+    await tui.stop();
+    expect(oscWrites()).toHaveLength(4);
+    expect(oscWrites()[3]).toContain(':clear=1:mac=');
+    sigcont?.();
+    expect(oscWrites()).toHaveLength(4);
+
+    captured.restore();
+    driver.unregisterSignalHandlers();
+  });
+
+  it('clears OSC 7577 on normal stop(), preserves it on SIGTERM and SIGHUP, and force-clears on second Ctrl+C', async () => {
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+
+    const makeReportedDriver = (harnessOverrides: Record<string, unknown> = {}) => {
+      const harness = { ...makeHarness(), ...harnessOverrides };
+      const tui = new KimiTUI(harness as never, {
+        ...makeStartupInput(),
+        programResumeToken: 'sig-token',
+      });
+      const driver = tui as unknown as SignalDriver;
+      const writes: string[] = [];
+      vi.spyOn(driver.state.terminal, 'write').mockImplementation((chunk: string) => {
+        writes.push(chunk);
+      });
+      vi.spyOn(driver.state.terminal, 'drainInput').mockResolvedValue(undefined);
+      vi.spyOn(driver.state.ui, 'stop').mockImplementation(() => {});
+      vi.spyOn(driver.state.ui, 'requestRender').mockImplementation(() => {});
+      tui.setAppState({ sessionId: 'ses-sig' });
+      tui.appendTranscriptEntry({
+        id: 'entry-1',
+        kind: 'user',
+        renderMode: 'plain',
+        content: 'hello',
+      });
+      const oscWrites = () => writes.filter((item) => item.startsWith('\u001B]7577;'));
+      expect(oscWrites()).toHaveLength(1);
+      expect(oscWrites()[0]).toContain(':argv=');
+      return { tui, driver, oscWrites };
+    };
+
+    const normal = makeReportedDriver();
+    await normal.tui.stop();
+    expect(normal.oscWrites()).toHaveLength(2);
+    expect(normal.oscWrites()[1]).toContain(':clear=1:mac=');
+
+    const sigterm = makeReportedDriver();
+    const sigtermCaptured = captureHandlers(sigterm.driver);
+    sigtermCaptured.signalHandlers.get('SIGTERM')?.();
+    await vi.waitFor(() => {
+      expect(exitSpy).toHaveBeenCalledWith(143);
+    });
+    expect(sigterm.oscWrites()).toHaveLength(1);
+    expect(sigterm.oscWrites()[0]).toContain(':argv=');
+    sigtermCaptured.restore();
+    sigterm.driver.unregisterSignalHandlers();
+
+    exitSpy.mockClear();
+    const sighup = makeReportedDriver();
+    const sighupCaptured = captureHandlers(sighup.driver);
+    sighupCaptured.signalHandlers.get('SIGHUP')?.();
+    expect(exitSpy).toHaveBeenCalledWith(129);
+    expect(sighup.oscWrites()).toHaveLength(1);
+    expect(sighup.oscWrites()[0]).toContain(':argv=');
+    sighupCaptured.restore();
+    sighup.driver.unregisterSignalHandlers();
+
+    exitSpy.mockClear();
+    let finishClose!: () => void;
+    const forceQuit = makeReportedDriver({
+      close: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            finishClose = resolve;
+          }),
+      ),
+    });
+    const inputListeners: Array<(data: string) => unknown> = [];
+    vi.spyOn(forceQuit.driver.state.ui, 'addInputListener').mockImplementation((listener) => {
+      inputListeners.push(listener);
+      return () => {};
+    });
+    const forceCaptured = captureHandlers(forceQuit.driver);
+    forceCaptured.signalHandlers.get('SIGTERM')?.();
+    await vi.waitFor(() => {
+      expect(finishClose).toBeDefined();
+    });
+    expect(forceQuit.oscWrites()).toHaveLength(1);
+
+    inputListeners.at(-1)?.('\u0003');
+    expect(forceQuit.oscWrites()).toHaveLength(2);
+    expect(forceQuit.oscWrites()[1]).toContain(':clear=1:mac=');
+    expect(exitSpy).toHaveBeenCalledWith(130);
+
+    finishClose();
+    forceCaptured.restore();
+    forceQuit.driver.unregisterSignalHandlers();
   });
 });

@@ -61,7 +61,6 @@ describe('SkillSelectorComponent', () => {
       onCancel,
     });
 
-    // Enter on 'cv'
     selector.handleInput(ENTER);
     let rendered = text(selector);
     expect(rendered).toContain('Skills › cv');
@@ -69,24 +68,20 @@ describe('SkillSelectorComponent', () => {
     expect(rendered).toContain('cv_ssh-ops');
     expect(rendered).toContain('cv_semaphore-ops');
 
-    // Enter on 'ops'
     selector.handleInput(ENTER);
     rendered = text(selector);
     expect(rendered).toContain('Skills › cv › ops');
     expect(rendered).toContain('semaphore');
     expect(rendered).toContain('cv_ssh-ops');
 
-    // Escape back to 'cv'
     selector.handleInput(ESC);
     rendered = text(selector);
     expect(rendered).toContain('Skills › cv');
 
-    // Escape back to root
     selector.handleInput(ESC);
     rendered = text(selector);
     expect(rendered).toContain('Select skill group');
 
-    // Escape at root cancels
     selector.handleInput(ESC);
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
@@ -100,17 +95,15 @@ describe('SkillSelectorComponent', () => {
       onCancel,
     });
 
-    // Drill down: Root -> cv -> ops -> semaphore
-    selector.handleInput(ENTER); // cv
-    selector.handleInput(ENTER); // ops
-    selector.handleInput(ENTER); // semaphore
+    selector.handleInput(ENTER);
+    selector.handleInput(ENTER);
+    selector.handleInput(ENTER);
 
     const rendered = text(selector);
     expect(rendered).toContain('Skills › cv › ops › semaphore');
     expect(rendered).toContain('cv_semaphore-ops');
     expect(rendered).toContain('Semaphore operations');
 
-    // Press Enter on cv_semaphore-ops
     selector.handleInput(ENTER);
     expect(onSelect).toHaveBeenCalledWith(semaphoreOps);
   });
@@ -125,7 +118,6 @@ describe('SkillSelectorComponent', () => {
       onCancel,
     });
 
-    // Type search 'uncat' at root
     selector.handleInput('u');
     selector.handleInput('n');
     selector.handleInput('c');
@@ -146,21 +138,17 @@ describe('SkillSelectorComponent', () => {
       onCancel,
     });
 
-    // Initial state: "All" tab active
     let rendered = text(selector);
     expect(rendered).toContain('Select skill group');
 
-    // Press Tab to cycle to next tab ("cv")
     selector.handleInput(TAB);
     rendered = text(selector);
     expect(rendered).toContain('Skills › cv');
 
-    // Press Tab to cycle to next tab ("Uncategorized")
     selector.handleInput(TAB);
     rendered = text(selector);
     expect(rendered).toContain('Skills › Uncategorized');
 
-    // Press Tab again to wrap back to "All" tab
     selector.handleInput(TAB);
     rendered = text(selector);
     expect(rendered).toContain('Select skill group');

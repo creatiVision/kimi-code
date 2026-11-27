@@ -11,7 +11,7 @@ import { environmentIsReady, type EnvironmentGenerationSnapshot, type Environmen
 import type { IHostFileSystem } from '#/os/interface/hostFileSystem';
 import { MAIN_AGENT_ID } from '#/session/agentLifecycle/agentLifecycle';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
-import { ISessionWorkspaceInfo } from '#/session/workspaceInfo/workspaceInfo';
+import { ISessionProjectInfo } from '#/session/projectInfo/projectInfo';
 import { resolveEffectiveWorkspaceRoots } from '#/session/workspaceContext/workspaceRoots';
 import { IEnvironmentService } from '#/app/environment/environment';
 
@@ -33,6 +33,14 @@ export interface IAgentEnvironmentService {
   acquireWhenReady(required?: readonly EnvironmentCapability[]): Promise<EnvironmentLease>;
   workspaceRoots(): EnvironmentWorkspaceRoots;
 }
+
+export interface IAgentEnvironmentOverlay {
+  readonly _serviceBrand: undefined;
+  decorate(lease: EnvironmentLease): EnvironmentLease;
+}
+
+export const IAgentEnvironmentOverlay: ServiceIdentifier<IAgentEnvironmentOverlay> =
+  createDecorator<IAgentEnvironmentOverlay>('agentEnvironmentOverlay');
 
 export const IAgentEnvironmentService: ServiceIdentifier<IAgentEnvironmentService> =
   createDecorator<IAgentEnvironmentService>('agentEnvironmentService');
@@ -116,7 +124,8 @@ export class AgentEnvironmentService implements IAgentEnvironmentService {
     @IEnvironmentService private readonly resolver: IEnvironmentService,
     @ISessionEventBus private readonly eventBus: ISessionEventBus,
     @ISessionContext private readonly session: ISessionContext,
-    @ISessionWorkspaceInfo private readonly workspaceInfo: ISessionWorkspaceInfo,
+    @ISessionProjectInfo private readonly projectInfo: ISessionProjectInfo,
+    @IAgentEnvironmentOverlay private readonly overlay: IAgentEnvironmentOverlay,
   ) {
     this.bindingSubscription = this.binding.onDidChange(() => this.changeEmitter.fire());
     this.registrySubscription = this.resolver.onDidChange((change) => {
@@ -141,7 +150,7 @@ export class AgentEnvironmentService implements IAgentEnvironmentService {
         host = undefined;
       }
     }
-    return resolveEffectiveWorkspaceRoots(this.session, binding, this.workspaceInfo, host);
+    return resolveEffectiveWorkspaceRoots(this.session, binding, this.projectInfo, host);
   }
 
   isAvailable(required: readonly EnvironmentCapability[] = []): boolean {
@@ -154,11 +163,11 @@ export class AgentEnvironmentService implements IAgentEnvironmentService {
   }
 
   acquire(required: readonly EnvironmentCapability[] = []): EnvironmentLease {
-    return this.resolver.acquire(this.binding.current, required);
+    return this.overlay.decorate(this.resolver.acquire(this.binding.current, required));
   }
 
   async acquireWhenReady(required: readonly EnvironmentCapability[] = []): Promise<EnvironmentLease> {
-    return this.resolver.acquireWhenReady(this.binding.current, required);
+    return this.overlay.decorate(await this.resolver.acquireWhenReady(this.binding.current, required));
   }
 
   dispose(): void {
@@ -181,6 +190,21 @@ registerScopedService(
   LifecycleScope.Agent,
   IAgentEnvironmentService,
   AgentEnvironmentService,
+  ScopeActivation.OnDemand,
+  'agentEnvironmentBinding',
+);
+
+class DefaultAgentEnvironmentOverlay implements IAgentEnvironmentOverlay {
+  declare readonly _serviceBrand: undefined;
+  decorate(lease: EnvironmentLease): EnvironmentLease {
+    return lease;
+  }
+}
+
+registerScopedService(
+  LifecycleScope.Session,
+  IAgentEnvironmentOverlay,
+  DefaultAgentEnvironmentOverlay,
   ScopeActivation.OnDemand,
   'agentEnvironmentBinding',
 );

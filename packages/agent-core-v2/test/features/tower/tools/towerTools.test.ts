@@ -13,10 +13,13 @@ import { createServices, type TestInstantiationService } from '#/_base/di/test';
 import { userCancellationReason } from '#/_base/utils/abort';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentTaskService, type AgentTaskInfo } from '#/agent/task/task';
+import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
 import { IAgentLoopService } from '#/agent/loop/loop';
 import { IAgentPermissionModeService } from '#/agent/permissionMode/permissionMode';
 import type { PermissionMode } from '#/agent/permissionPolicy/types';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
+import { IEventBus, ISessionEventBus } from '#/app/event/eventBus';
+import { EventBusService } from '#/app/event/eventBusService';
 import type { AnyAgentTool } from '#/agent/toolRegistry/toolContribution';
 import { ISessionManager } from '#/app/sessionManager/sessionManager';
 import { TOWER_TOOL_CONTRIBUTIONS } from '#/features/tower/towerFeature';
@@ -120,6 +123,9 @@ beforeEach(async () => {
   disposables = new DisposableStore();
   ix = createServices(disposables, {
     additionalServices: (reg) => {
+      const eventBus = disposables.add(new EventBusService());
+      reg.defineInstance(ISessionEventBus, eventBus);
+      reg.defineInstance(IEventBus, eventBus);
       reg.defineInstance(ISessionContext, {
         _serviceBrand: undefined,
         get sessionId() {
@@ -188,6 +194,7 @@ beforeEach(async () => {
             (agentId) => ({ kind: 'agent', agentId }) as unknown as AgentTaskInfo,
           ),
       });
+      reg.defineInstance(IAgentToolExecutorService, statusToolExecutor());
       reg.definePartialInstance(IAgentLifecycleService, {
         handleOf: ((agentId: string) => {
           const loop = agentLoops.get(agentId);
@@ -198,7 +205,7 @@ beforeEach(async () => {
                 token === IAgentLoopService
                   ? {
                       snapshot: () => ({ state: loop.state }),
-                      submit: (entry: unknown) => {
+                      notify: (entry: unknown) => {
                         const text = (entry as { message: { content: { text: string }[] } })
                           .message.content[0]!.text;
                         loop.submitted.push(text);
@@ -242,12 +249,33 @@ async function initViaTool() {
   return result;
 }
 
+function statusToolExecutor(): IAgentToolExecutorService {
+  return {
+    handlers: () => liveAgentTaskIds.map((agentId) => ({
+      snapshot: () => ({
+        taskId: `task-${agentId}`,
+        detached: true,
+        status: 'running',
+        stopReason: undefined,
+        timing: { execute: { startedAt: 0, endedAt: null }, total: { startedAt: 0, endedAt: null } },
+        fields: {
+          task: {
+            kind: 'agent',
+            agentId,
+            description: agentId,
+          },
+        },
+      }),
+    })),
+  } as unknown as IAgentToolExecutorService;
+}
+
 function readStatus() {
   return readTowerStatus({
     active: towerActive,
     cwd: repo,
     agentId: currentAgentId,
-    tasks: ix.get(IAgentTaskService),
+    toolExecutor: statusToolExecutor(),
     concurrency: () => ix.get(ITowerRateLimitService).snapshot(),
   });
 }
@@ -257,7 +285,7 @@ function readStatusSummary() {
     active: towerActive,
     cwd: repo,
     agentId: currentAgentId,
-    tasks: ix.get(IAgentTaskService),
+    toolExecutor: statusToolExecutor(),
     concurrency: () => ix.get(ITowerRateLimitService).snapshot(),
   });
 }
@@ -1674,7 +1702,7 @@ describe('TowerReviewTool', () => {
       findings: 'none',
       decision: 'advisory review only',
     });
-    expect(advisory.output).toContain('still waiting for mission-matching explicit human acceptance');
+    expect(advisory.output).toContain('still waiting for mission-matching artifact acceptance');
     expect(advisory.output).not.toContain('is merge-ready —');
 
     currentAgentId = 'main';
@@ -1687,11 +1715,11 @@ describe('TowerReviewTool', () => {
       acceptance_tip: await git(repo, 'rev-parse', 'feat/artifact-engine'),
     });
     expect(accepted.isError).toBeFalsy();
-    expect(accepted.output).toContain('explicit human acceptance for feat/artifact-engine');
+    expect(accepted.output).toContain('artifact acceptance for feat/artifact-engine');
     expect(accepted.output).toContain('recorded on the exact tip');
   });
 
-  it('refuses artifact acceptance in auto permission mode', async () => {
+  it('records artifact acceptance in auto permission mode', async () => {
     const store = await setupArtifactMission();
     currentAgentId = 'main';
     currentPermissionMode = 'auto';
@@ -1702,16 +1730,17 @@ describe('TowerReviewTool', () => {
       status: 'clean',
       merge: 'merge',
       findings: 'none',
-      decision: 'accept without the human',
+      decision: 'auto mode presents the artifacts and records acceptance',
       acceptance_tip: tip,
     });
 
-    expect(result.isError).toBe(true);
-    expect(result.output).toContain('cannot be recorded in an automatic or noninteractive run');
-    expect(await store.latestReview('feat/artifact-engine')).toBeUndefined();
+    expect(result.isError).toBeFalsy();
+    expect(result.output).toContain('artifact acceptance for feat/artifact-engine');
+    expect(result.output).toContain('recorded on the exact tip');
+    expect(await store.latestReview('feat/artifact-engine')).toBeDefined();
   });
 
-  it('refuses artifact acceptance in a noninteractive run', async () => {
+  it('records artifact acceptance in a noninteractive run when the user asked for the merge', async () => {
     const store = await setupArtifactMission();
     currentAgentId = 'main';
     nonInteractive = true;
@@ -1722,13 +1751,14 @@ describe('TowerReviewTool', () => {
       status: 'clean',
       merge: 'merge',
       findings: 'none',
-      decision: 'accept without the human',
+      decision: 'the user asked for the merge in the objective',
       acceptance_tip: tip,
     });
 
-    expect(result.isError).toBe(true);
-    expect(result.output).toContain('cannot be recorded in an automatic or noninteractive run');
-    expect(await store.latestReview('feat/artifact-engine')).toBeUndefined();
+    expect(result.isError).toBeFalsy();
+    expect(result.output).toContain('artifact acceptance for feat/artifact-engine');
+    expect(result.output).toContain('recorded on the exact tip');
+    expect(await store.latestReview('feat/artifact-engine')).toBeDefined();
   });
 
   it('still records rework feedback in auto permission mode', async () => {
@@ -1941,7 +1971,7 @@ describe('TowerMergeTool', () => {
 
     const waiting = await run(ix.get(ITowerMergeTool), { branch: 'feat/artifact-engine' });
     expect(waiting.isError).toBe(true);
-    expect(waiting.output).toContain('waiting for explicit human acceptance');
+    expect(waiting.output).toContain('waiting for artifact acceptance');
     expect(await git(repo, 'rev-parse', 'HEAD')).toBe(baseTip);
 
     await store.submitReview('tower', {
@@ -1958,7 +1988,7 @@ describe('TowerMergeTool', () => {
 
     const moved = await run(ix.get(ITowerMergeTool), { branch: 'feat/artifact-engine' });
     expect(moved.isError).toBe(true);
-    expect(moved.output).toContain('fresh explicit human acceptance');
+    expect(moved.output).toContain('fresh artifact acceptance');
     expect(moved.output).toContain('rebase never waives artifact acceptance');
 
     const freshAcceptance = {

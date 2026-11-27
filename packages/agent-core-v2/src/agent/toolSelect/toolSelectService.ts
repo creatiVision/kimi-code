@@ -2,30 +2,38 @@ import { Service } from '#/_base/di/service';
 import { LifecycleScope } from '#/app/scopes';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { abortable } from '#/_base/utils/abort';
-import { IFlagService } from '#/app/flag/flag';
-import type { ToolDescription as Tool } from '#human/llm/message';
-import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
+import {
+  TOOL_LIFECYCLE_PART_KIND,
+  readToolLifecycleMeta,
+  type ContentPart,
+  type ToolDescription as Tool,
+} from '@moonshot-ai/core/llm/message';
+import { AgentSpaceImpl } from '#/agent/agentContext/agentSpace';
 import type { ContextMessage } from '#/agent/contextMemory/types';
 import { IAgentReminderService } from '#/features/reminder/reminderService';
-import { IAgentProfileService } from '#/agent/profile/profile';
+import { wrapSystemReminder } from '#/features/reminder/systemReminder';
+import { IAgentLoopService } from '#/agent/loop/loop';
 import { IAgentToolPolicyService } from '#/agent/toolPolicy/toolPolicy';
 import { isMcpToolName, type ToolInfo } from '#/tool/toolContract';
+import { toLegacyToolReturn } from '#/tool/executor';
 import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
+import { legacyRejectedResult, runLegacyStarting } from '#/agent/toolExecutor/legacyHooks';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IEventDispatcher } from '#/state/eventDispatcher';
-import { ISessionMcpHandle } from '#/session/mcp/sessionMcpHandle';
 
 import {
-  collectLoadedDynamicTools,
+  collectCurrentDynamicTools,
+  collectPendingSchemaUpdateNames,
   foldAnnouncedToolNames,
   isDynamicToolSchemaMessage,
   isLoadableToolsAnnouncement,
+  isLoadableToolsSnapshotAnnouncement,
+  LOADABLE_TOOLS_VARIANT,
   renderLoadableToolsAnnouncement,
   shapeUnsupportedDynamicToolContext,
 } from './dynamicTools';
-import { TOOL_SELECT_FLAG_ID } from './flag';
 import {
   IAgentToolSelectService,
   SELECT_TOOLS_TOOL_NAME,
@@ -39,7 +47,6 @@ import {
   ToolSelectInitialized,
   ToolSelectToolsChanged,
   toolSelectKey,
-  toolSelectSchemaSignature,
   toolSelectVersionSignature,
   type ToolSelectModelState,
   type ToolSelectTool,
@@ -56,51 +63,117 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
 
   private reconcileTail: Promise<void> = Promise.resolve();
   private readonly notifiedUpdates = new Set<string>();
+  private pendingInitialization: readonly ToolSelectTool[] | undefined;
+  private projectedAnnouncements: readonly ContextMessage[] = [];
+  private projectedHistoryRevision = -1;
 
   constructor(
     @IAgentToolRegistryService private readonly toolRegistry: IAgentToolRegistryService,
-    @IAgentProfileService private readonly profile: IAgentProfileService,
+    @IAgentLoopService private readonly profile: IAgentLoopService,
     @IAgentToolPolicyService private readonly toolPolicy: IAgentToolPolicyService,
-    @IAgentContextMemoryService private readonly context: IAgentContextMemoryService,
     @IAgentToolExecutorService toolExecutor: IAgentToolExecutorService,
-    @IFlagService private readonly flags: IFlagService,
     @IAgentStateService private readonly states: IAgentStateService,
     @IEventDispatcher private readonly dispatcher: IEventDispatcher,
     @IAgentScopeContext private readonly scopeContext: IAgentScopeContext,
-    @ISessionMcpHandle private readonly mcpHandle: ISessionMcpHandle,
     @IAgentReminderService private readonly reminder: IAgentReminderService,
   ) {
     super();
     this.states.contributeState(toolSelectKey);
-    this._register(
-      toolExecutor.registerUnavailableToolDescriber((name) => this.describeUnavailableTool(name)),
-    );
-    this._register(
-      toolExecutor.registerMissingToolDescriber((name) => this.describeMissingTool(name)),
-    );
+    this._register(toolExecutor.registerHook({
+      validating: (context) => {
+        if (!this.enabled()) return undefined;
+        if (!collectPendingSchemaUpdateNames(this.history(), this.currentTools()).has(context.call.name)) {
+          return undefined;
+        }
+        const text = schemaUpdateReloadToolOutput(context.call.name);
+        return {
+          reject: text,
+          result: toLegacyToolReturn({ output: text, isError: true }, context.call.name),
+        };
+      },
+      starting: (context) => {
+        const text = this.describeUnavailableTool(context.call.name);
+        return text === undefined
+          ? undefined
+          : runLegacyStarting(context, (event) => event.veto({ output: text, isError: true }));
+      },
+      afterExecute: (context) => {
+        const text = this.describeMissingTool(context.call.name);
+        return text === undefined ? undefined : legacyRejectedResult(context, text);
+      },
+    }));
   }
 
-  featureEnabled(): boolean {
-    return this.flags.enabled(TOOL_SELECT_FLAG_ID);
+  private history(): readonly ContextMessage[] {
+    const space = this.scopeContext.agentContext.space;
+    return space instanceof AgentSpaceImpl ? space.readHistory() as readonly ContextMessage[] : [];
   }
 
-  enabled(capabilities: ToolSelectCapabilities = this.profile.getModelCapabilities()): boolean {
-    return (
-      capabilities.dynamically_loaded_tools === true &&
-      capabilities.tool_use === true &&
-      this.featureEnabled()
-    );
+  enabled(capabilities: ToolSelectCapabilities | undefined = this.profile.getModelCapabilities()): boolean {
+    return capabilities?.dynamically_loaded_tools === true && capabilities.tool_use === true;
   }
 
   async prepareForRequest(signal?: AbortSignal): Promise<void> {
-    await (signal === undefined ? this.mcpHandle.ready : abortable(this.mcpHandle.ready, signal));
-    const work = this.reconcileTail.then(() => this.reconcile(signal));
+    await this.reconcileForRequest(signal, true);
+  }
+
+  async prepareCatalog(signal?: AbortSignal): Promise<void> {
+    await this.reconcileForRequest(signal, false);
+  }
+
+  private async reconcileForRequest(signal: AbortSignal | undefined, publishInitialization: boolean): Promise<void> {
+    const work = this.reconcileTail.then(async () => {
+      if (publishInitialization) await this.publishDeferredInitialization();
+      await this.reconcile(signal, publishInitialization);
+    });
     this.reconcileTail = work.catch(() => {});
     await (signal === undefined ? work : abortable(work, signal));
   }
 
   defaultTools(disclosure = this.enabled()): readonly Tool[] {
     return this.defaultToolsForDisclosure(disclosure);
+  }
+
+  initialTools(): readonly Tool[] {
+    const tools = this.initialToolInfos();
+    return this.activeEntries(tools, true).map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters ?? EMPTY_TOOL_PARAMETERS,
+      deferred: tool.disclosure === 'deferred' ? true : undefined,
+    }));
+  }
+
+  requestTools(
+    base: readonly Tool[] | undefined,
+    disclosure = this.enabled(),
+  ): readonly Tool[] {
+    // Non-negotiable product decision: top-level tools come only from shaping the frozen loop
+    // baseline, never from the live registry. Tools outside the baseline (late-connected MCP
+    // servers or mid-session list_changed additions) are announced in reminders only: models
+    // with dynamically_loaded_tools load them via select_tools; other models cannot call them
+    // in this session. Appending them would invalidate the provider prompt cache prefix.
+    const tools = base ?? [];
+    let shaped: Tool[] | undefined;
+    for (let index = 0; index < tools.length; index += 1) {
+      const tool = tools[index]!;
+      const drop = disclosure
+        ? tool.deferred === true
+        : tool.name === SELECT_TOOLS_TOOL_NAME;
+      if (drop) {
+        if (shaped === undefined) shaped = tools.slice(0, index);
+        continue;
+      }
+      if (!disclosure && tool.deferred === true) {
+        if (shaped === undefined) shaped = tools.slice(0, index);
+        const { deferred: _deferred, ...description } = tool;
+        void _deferred;
+        shaped.push(description);
+        continue;
+      }
+      shaped?.push(tool);
+    }
+    return shaped ?? tools;
   }
 
   shapeTools(
@@ -114,14 +187,20 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
     messages: readonly ContextMessage[],
     disclosure = this.enabled(),
     tools = this.defaultTools(disclosure),
+    deferred?: readonly Tool[],
   ): readonly ContextMessage[] {
-    return this.shapeHistoryForDisclosure(messages, disclosure, tools);
+    const shaped = this.shapeHistoryForDisclosure(messages, disclosure, tools, deferred);
+    if (deferred !== undefined) {
+      this.projectedAnnouncements = shaped.filter(isLoadableToolsAnnouncement);
+      this.projectedHistoryRevision = this.profile.historyRevision();
+    }
+    return shaped;
   }
 
   load(names: readonly string[]): LoadToolsResult {
     const current = this.currentTools();
     const loadable = new Set(this.loadableToolNames());
-    const loaded = collectLoadedDynamicTools(this.context.get(), current);
+    const loaded = collectCurrentDynamicTools(this.history(), current);
     const historicallyLoaded = this.historicallyLoadedToolNames();
     this.resetFailuresIfToolsChanged(current);
     const toLoad: string[] = [];
@@ -193,15 +272,17 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
 
   loadableToolsAnnouncement(
     lastDisclosure?: ToolSelectAnnouncementDisclosure,
+    includeSnapshot = true,
   ): ToolSelectAnnouncement | undefined {
-    if (!this.featureEnabled()) return undefined;
     const state = this.modelState();
     if (state.initial === undefined) return undefined;
     this.resetFailuresIfToolsChanged(state.current);
     const revision = state.changes.length;
-    const lastRevision = lastDisclosure?.revision;
+    let lastRevision = lastDisclosure?.revision;
+    if (!includeSnapshot && (lastRevision === undefined || lastRevision > revision)) lastRevision = 0;
     if (lastRevision === undefined || lastRevision > revision) {
-      const legacy = this.legacyAnnouncement(revision);
+      const legacy = this.legacyAnnouncement(revision, !includeSnapshot);
+      if (!includeSnapshot) return legacy?.disclosure.kind === 'snapshot' ? undefined : legacy;
       if (legacy !== undefined) return legacy;
       const tools = state.current.filter(
         (info) => this.isDynamicallyLoadable(info) && this.toolPolicy.isToolActive(info.name, info.source),
@@ -234,18 +315,24 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
         },
       };
     }
-    return this.legacyAnnouncement(revision);
+    const legacy = this.legacyAnnouncement(revision, !includeSnapshot);
+    return !includeSnapshot && legacy?.disclosure.kind === 'snapshot' ? undefined : legacy;
   }
 
-  private legacyAnnouncement(revision: number): ToolSelectAnnouncement | undefined {
+  private legacyAnnouncement(revision: number, excludeBaseline = false): ToolSelectAnnouncement | undefined {
     const state = this.modelState();
-    const history = this.context.get();
+    const history = excludeBaseline && this.projectedHistoryRevision === this.profile.historyRevision()
+      ? this.projectedAnnouncements
+      : this.history();
     const announced = foldAnnouncedToolNames(history);
+    const baselineNames = new Set(
+      (excludeBaseline ? this.profile.baselineTools() : []).map((tool) => tool.name),
+    );
     const loadable = state.current.filter(
       (info) => this.isDynamicallyLoadable(info) && this.toolPolicy.isToolActive(info.name, info.source),
     );
     const loadableNames = new Set(loadable.map((tool) => tool.name));
-    const added = loadable.filter((tool) => !announced.has(tool.name));
+    const added = loadable.filter((tool) => !announced.has(tool.name) && !baselineNames.has(tool.name));
     const known = [
       ...state.current,
       ...(state.initial ?? []),
@@ -286,7 +373,7 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
     return this.activeTools('initial');
   }
 
-  private initialTools(): readonly ToolSelectTool[] {
+  private initialToolInfos(): readonly ToolSelectTool[] {
     return this.modelState().initial ?? this.activeTools('initial');
   }
 
@@ -297,30 +384,63 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
   }
 
   private liveTools(origin: ToolSelectTool['origin']): readonly ToolSelectTool[] {
-    const live = this.toolRegistry.listLive?.() ?? this.toolRegistry.list();
+    const live = this.toolRegistry.list();
     return live
       .map((info) => normalizeTool(info, origin))
       .toSorted((left, right) => left.name.localeCompare(right.name));
   }
 
-  private async reconcile(signal?: AbortSignal): Promise<void> {
+  private async publishDeferredInitialization(): Promise<void> {
+    const tools = this.pendingInitialization;
+    if (tools === undefined) return;
+    this.pendingInitialization = undefined;
+    await this.dispatcher.dispatch(
+      new ToolSelectInitialized({ agentId: this.scopeContext.agentId, tools }),
+    );
+  }
+
+  private async reconcile(signal: AbortSignal | undefined, publishInitialization: boolean): Promise<void> {
     signal?.throwIfAborted();
     const state = this.modelState();
     const live = this.liveTools('initial');
     if (state.initial === undefined) {
-      await this.dispatcher.dispatch(
-        new ToolSelectInitialized({ agentId: this.scopeContext.agentId, tools: this.activeTools('initial') }),
-      );
+      const tools = this.activeTools('initial');
+      if (publishInitialization) {
+        await this.dispatcher.dispatch(
+          new ToolSelectInitialized({ agentId: this.scopeContext.agentId, tools }),
+        );
+      } else {
+        this.pendingInitialization = tools;
+        this.states.set(toolSelectKey, {
+          initial: tools.map((tool) => ({ ...tool })),
+          current: tools.map((tool) => ({ ...tool })),
+          changes: [],
+        });
+      }
       this.notifyUpdatedTools(live, signal);
       return;
     }
     const current = state.current;
-    const currentNames = new Set(current.map((tool) => tool.name));
+    const currentByName = new Map(current.map((tool) => [tool.name, tool]));
     const active = this.activeTools('initial');
     const activeNames = new Set(active.map((tool) => tool.name));
-    const removed = current.filter((tool) => !activeNames.has(tool.name));
-    const added = active.flatMap((tool) =>
-      currentNames.has(tool.name) ? [] : [{ ...tool, origin: 'runtime' as const }]);
+    const replaced = active.flatMap((tool) => {
+      const previous = currentByName.get(tool.name);
+      if (previous === undefined) return [];
+      if (toolSelectVersionSignature(previous) === toolSelectVersionSignature(tool)) return [];
+      const next = { ...tool, origin: previous.origin };
+      if (!this.isDynamicallyLoadable(previous) || !this.isDynamicallyLoadable(next)) return [];
+      return [{ removed: previous, added: next }];
+    });
+    const removed = [
+      ...current.filter((tool) => !activeNames.has(tool.name)),
+      ...replaced.map((change) => change.removed),
+    ];
+    const added = [
+      ...active.flatMap((tool) =>
+        currentByName.has(tool.name) ? [] : [{ ...tool, origin: 'runtime' as const }]),
+      ...replaced.map((change) => change.added),
+    ];
     if (added.length > 0 || removed.length > 0) {
       signal?.throwIfAborted();
       await this.dispatcher.dispatch(
@@ -364,7 +484,7 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
   }
 
   private capableTools(includeRuntime: boolean): readonly ToolSelectTool[] {
-    const initial = this.initialTools();
+    const initial = this.initialToolInfos();
     const initialNames = new Set(initial.map((tool) => tool.name));
     const current = this.currentTools();
     const currentByName = new Map(current.map((tool) => [tool.name, tool]));
@@ -380,7 +500,7 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
   ): readonly ShapedToolEntry[] {
     const activeEntries = this.activeEntries(entries, disclosure);
     if (!disclosure) return activeEntries;
-    const loaded = collectLoadedDynamicTools(this.context.get(), this.currentTools());
+    const loaded = collectCurrentDynamicTools(this.history(), this.currentTools());
     const shaped: ShapedToolEntry[] = [];
     for (const entry of activeEntries) {
       if (entry.name === SELECT_TOOLS_TOOL_NAME) {
@@ -401,9 +521,24 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
     messages: readonly ContextMessage[],
     disclosure: boolean,
     tools: readonly Tool[],
+    deferred?: readonly Tool[],
   ): readonly ContextMessage[] {
     if (!disclosure) return shapeUnsupportedDynamicToolContext(messages);
-    return this.shapeActiveHistory(messages, tools);
+    const shaped = this.shapeActiveHistory(messages, tools);
+    if (deferred === undefined) return shaped;
+    const deferredNames = new Set(deferred.map((tool) => tool.name));
+    const initialTools = this.initialToolInfos().filter((info) => deferredNames.has(info.name));
+    const withoutSnapshot = shaped.filter((message) => !isLoadableToolsSnapshotAnnouncement(message));
+    if (initialTools.length === 0) return withoutSnapshot;
+    const snapshot: ToolSelectAnnouncementDisclosure = { kind: 'snapshot', revision: 0, tools: initialTools };
+    return [
+      {
+        role: 'user',
+        content: renderSnapshotAnnouncement(initialTools),
+        origin: { kind: 'injection', variant: LOADABLE_TOOLS_VARIANT, disclosure: snapshot },
+      },
+      ...withoutSnapshot,
+    ];
   }
 
   private readonly failedSelectionAttempts = new Map<string, number>();
@@ -433,7 +568,7 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
 
   private historicallyLoadedToolNames(): Set<string> {
     const names = new Set<string>();
-    for (const message of this.context.get()) {
+    for (const message of this.history()) {
       if (!isDynamicToolSchemaMessage(message)) continue;
       for (const tool of message.tools ?? []) names.add(tool.name);
     }
@@ -460,17 +595,19 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
     if (info === undefined) {
       return isMcpToolName(name) && this.toolPolicy.isToolActive(name, 'mcp');
     }
+    if (!this.enabled()) return this.toolPolicy.isToolActive(name, info.source);
     return (
       this.toolPolicy.isToolActive(name, info.source) &&
+      !collectPendingSchemaUpdateNames(this.history(), this.currentTools()).has(name) &&
       (!this.isDynamicallyLoadable(info) ||
-        collectLoadedDynamicTools(this.context.get(), this.currentTools()).has(name))
+        collectCurrentDynamicTools(this.history(), this.currentTools()).has(name))
     );
   }
 
   private isDynamicallyLoadable(info: ToolInfo | ToolSelectTool): boolean {
     return info.disclosure === 'deferred' ||
       ('origin' in info && info.origin === 'runtime' &&
-        !this.initialTools().some(
+        !this.initialToolInfos().some(
           (tool) => tool.name === info.name && tool.disclosure !== 'deferred',
         ));
   }
@@ -492,10 +629,14 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
     tools: readonly Tool[],
   ): readonly ContextMessage[] {
     const inlineNames = new Set(tools.filter((tool) => tool.deferred !== true).map((tool) => tool.name));
+    const declaredDynamicTools = new Set<string>();
     let shaped: ContextMessage[] | undefined;
     for (let i = 0; i < messages.length; i += 1) {
       const message = messages[i]!;
-      const next = this.shapeActiveMessage(message, inlineNames);
+      const announced = isLoadableToolsAnnouncement(message)
+        ? this.shapeLifecycleAnnouncement(message, declaredDynamicTools)
+        : message;
+      const next = this.shapeActiveMessage(announced, inlineNames, declaredDynamicTools);
       if (next === message) {
         if (shaped !== undefined) shaped.push(message);
         continue;
@@ -506,32 +647,50 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
     return shaped ?? messages;
   }
 
+  private shapeLifecycleAnnouncement(
+    message: ContextMessage,
+    declaredDynamicTools: Set<string>,
+  ): ContextMessage {
+    let content: ContextMessage['content'] | undefined;
+    for (let i = 0; i < message.content.length; i += 1) {
+      const part = message.content[i]!;
+      if (part.type !== 'text') {
+        content?.push(part);
+        continue;
+      }
+      const lifecycle = readToolLifecycleMeta(part);
+      if (lifecycle === undefined) {
+        content?.push(part);
+        continue;
+      }
+      const removed = lifecycle.removed.filter((name) => declaredDynamicTools.delete(name));
+      const text = lifecycle.added.some((name) => lifecycle.removed.includes(name))
+        ? wrapSystemReminder(renderLoadableToolsAnnouncement(lifecycle.added, lifecycle.removed))
+        : part.text;
+      if (removed.length === lifecycle.removed.length && text === part.text) {
+        content?.push(part);
+        continue;
+      }
+      if (content === undefined) content = message.content.slice(0, i);
+      content.push({ ...part, text, meta: { ...lifecycle, removed } });
+    }
+    return content === undefined ? message : { ...message, content };
+  }
+
   private shapeActiveMessage(
     message: ContextMessage,
     inlineNames: ReadonlySet<string>,
+    declaredDynamicTools: Set<string>,
   ): ContextMessage | undefined {
     if (message.role !== 'system') return message;
     const tools = message.tools;
     if (tools === undefined || tools.length === 0) return message;
 
-    const current = this.currentTools();
-    const loaded = collectLoadedDynamicTools(this.context.get(), current);
     let kept: Tool[] | undefined;
     for (let i = 0; i < tools.length; i += 1) {
       const tool = tools[i]!;
-      const info = current.find((entry) => entry.name === tool.name);
-      const active = info === undefined
-        ? isMcpToolName(tool.name) && this.toolPolicy.isToolActive(tool.name, 'mcp')
-        : this.toolPolicy.isToolActive(info.name, info.source);
-      const loadedSchema = loaded.get(tool.name);
-      const keep = !inlineNames.has(tool.name) && (isMcpToolName(tool.name)
-        ? this.toolPolicy.isToolActive(tool.name, 'mcp') &&
-          (loadedSchema === undefined ||
-            toolSelectSchemaSignature(loadedSchema) === toolSelectSchemaSignature(tool))
-        : active &&
-          loadedSchema !== undefined &&
-          toolSelectSchemaSignature(loadedSchema) === toolSelectSchemaSignature(tool));
-      if (keep) {
+      if (!inlineNames.has(tool.name) && !declaredDynamicTools.has(tool.name)) {
+        declaredDynamicTools.add(tool.name);
         if (kept !== undefined) kept.push(tool);
         continue;
       }
@@ -579,6 +738,9 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
   }
 
   private describeUnavailableTool(name: string): string | undefined {
+    if (this.enabled() && collectPendingSchemaUpdateNames(this.history(), this.currentTools()).has(name)) {
+      return schemaUpdateReloadToolOutput(name);
+    }
     if (!this.isInactiveLoadedTool(name)) return undefined;
     return inactiveLoadedToolOutput(name);
   }
@@ -610,21 +772,27 @@ function normalizeTool(info: ToolInfo, origin: ToolSelectTool['origin']): ToolSe
   };
 }
 
-function renderSnapshotAnnouncement(tools: readonly ToolSelectTool[]): string {
+function renderSnapshotAnnouncement(tools: readonly ToolSelectTool[]): ContentPart[] {
   const names = tools.map((tool) => tool.name).toSorted((a, b) => a.localeCompare(b));
-  return renderLoadableToolsAnnouncement(names, [], names.length > 0);
+  return [{
+    type: 'text',
+    text: wrapSystemReminder(renderLoadableToolsAnnouncement(names, [], names.length > 0)),
+    meta: { kind: TOOL_LIFECYCLE_PART_KIND, added: names, removed: [] },
+  }];
 }
 
 function renderDeltaAnnouncement(
   added: readonly ToolSelectTool[],
   removed: readonly ToolSelectTool[],
   hasLoadable: boolean,
-): string {
-  return renderLoadableToolsAnnouncement(
-    added.map((tool) => tool.name),
-    removed.map((tool) => tool.name),
-    hasLoadable,
-  );
+): ContentPart[] {
+  const addedNames = added.map((tool) => tool.name);
+  const removedNames = removed.map((tool) => tool.name);
+  return [{
+    type: 'text',
+    text: wrapSystemReminder(renderLoadableToolsAnnouncement(addedNames, removedNames, hasLoadable)),
+    meta: { kind: TOOL_LIFECYCLE_PART_KIND, added: addedNames, removed: removedNames },
+  }];
 }
 
 function suggestToolNames(name: string, pool: readonly string[]): readonly string[] {
@@ -646,6 +814,10 @@ function suggestToolNames(name: string, pool: readonly string[]): readonly strin
     }
   }
   return [...matches].toSorted((a, b) => a.localeCompare(b)).slice(0, 3);
+}
+
+function schemaUpdateReloadToolOutput(name: string): string {
+  return `Tool "${name}" has a schema update. Use select_tools to load the updated schema before calling it again.`;
 }
 
 function inactiveLoadedToolOutput(name: string): string {

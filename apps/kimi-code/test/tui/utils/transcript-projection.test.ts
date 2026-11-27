@@ -116,6 +116,27 @@ function summary(components: readonly Component[], presentation = options()) {
 }
 
 describe('transcript projection', () => {
+  it.each([
+    ['finished after 3 seconds', 3_500, [false, true, false]],
+    ['finished within 3 seconds', 2_000, [false, false, false]],
+  ] as const)('shows the Reviewing tail at 2999, 3000 and 5000 ms for a review %s', (_label, endsAt, expected) => {
+    const bash = tool('Bash', { command: 'rm -rf dist' }, null);
+    const callId = bash.toolCallView.id as ToolCallId;
+    const group = onlyGroup([bash], options({ toolCallDensity: 'compact' }));
+    let clock = 0;
+    const timeline = new TurnTimeline(() => instant(clock));
+    timeline.turnStarted();
+    const reviewingAt = (now: number) => {
+      const view = groupView(group, timeline, now, true);
+      return (view.tail ? tailText(view.tail, 80, instant(now)) : '').includes('Reviewing');
+    };
+
+    timeline.reviewStarted(callId, 'Bash');
+    clock = endsAt;
+    timeline.reviewEnded(callId);
+    expect([2_999, 3_000, 5_000].map(reviewingAt)).toEqual(expected);
+  });
+
   it('returns the original source list when every grouping option is off or not fullscreen', () => {
     const read = tool('Read', { path: '/work/a.ts' });
     const group = new ReadGroupComponent(undefined);
@@ -1169,5 +1190,40 @@ describe('fold rules', () => {
     expect(group.members.map((item) => item.display)).toEqual([unnamed]);
     expect(titleText(groupView(group, timeline, 100).title)).toBe('Using tools');
     expect(project([unnamed]).map((projection) => projection.kind)).toEqual(['single']);
+  });
+
+  it.each([
+    ['compact', ['group', 'row', 'row', 'group']],
+    ['balanced', ['group', 'row', 'row', 'group']],
+    ['detailed', ['group', 'single', 'single', 'group']],
+  ] as const)('keeps cron changes out of the groups in %s', (toolCallDensity, kinds) => {
+    const components = [
+      thought(1000),
+      tool('CronCreate', { cron: '*/5 * * * *', prompt: 'check CI' }),
+      tool('CronDelete', { id: 'cron-1' }),
+      tool('CronList'),
+    ];
+
+    expect(project(components, options({ toolCallDensity })).map((item) => item.kind)).toEqual(kinds);
+  });
+
+  it.each([
+    ['compact', ['group', 'row', 'group']],
+    ['balanced', ['group', 'row', 'row']],
+    ['detailed', ['group', 'single', 'single']],
+  ] as const)('keeps an MCP authenticate call out of the groups in %s', (toolCallDensity, kinds) => {
+    const components = [
+      tool('Read', { path: '/work/.mcp.json' }),
+      tool('mcp__linear__authenticate', {}, null),
+      tool('mcp__linear__list_issues'),
+    ];
+
+    expect(project(components, options({ toolCallDensity })).map((item) => item.kind)).toEqual(kinds);
+  });
+
+  it('keeps the authenticate call of a server whose name ends in an underscore out of the compact groups', () => {
+    const components = [tool('Read', { path: '/work/.mcp.json' }), tool('mcp__linear_prod___authenticate', {}, null)];
+
+    expect(project(components, compact).map((item) => item.kind)).toEqual(['group', 'row']);
   });
 });

@@ -2,7 +2,12 @@
 
 export { Marked, type Token, type Tokens } from "marked";
 // Animation frames
-export { ANIMATION_FRAME_INTERVAL_MS, type AnimationClock, AnimationFrameScheduler } from "./animation-frame.ts";
+export {
+	ANIMATION_FRAME_INTERVAL_MS,
+	type AnimationClock,
+	AnimationFrameScheduler,
+	MAX_ANIMATION_FRAME_RATE,
+} from "./animation-frame.ts";
 // Autocomplete support
 export {
 	type AutocompleteContext,
@@ -87,6 +92,7 @@ export { type FuzzyMatch, fuzzyFilter, fuzzyMatch } from "./fuzzy.ts";
 // Keybindings
 export {
 	getKeybindings,
+	getSelectPageIndex,
 	type Keybinding,
 	type KeybindingConflict,
 	type KeybindingDefinition,
@@ -115,6 +121,14 @@ export { type RenderLatexOptions, renderLatex } from "./latex.ts";
 // Native platform integration
 export { getNativeClipboard, type NativeClipboard } from "./native-platform.ts";
 export { oklabToOkhslLightness } from "./oklab.ts";
+// Program resume reporting (OSC 7577)
+export {
+	formatProgramResume,
+	formatProgramResumeClear,
+	type ProgramResumeCommand,
+	type ProgramResumeSender,
+	takeProgramResumeToken,
+} from "./program-resume.ts";
 // Program status reporting (OSC 7501)
 export { formatProgramStatus, type ProgramStatus } from "./program-status.ts";
 // Input buffering for batch splitting
@@ -194,6 +208,7 @@ export { TuiMainScreen, type TuiMainScreenRenderState } from "./tui-main-screen.
 // Utilities
 export {
 	getOsc8LinkAtColumn,
+	replaceControlCharacters,
 	sliceByColumn,
 	stripTerminalSequences,
 	truncateToWidth,

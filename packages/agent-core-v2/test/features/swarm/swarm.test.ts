@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { appendContext } from '../../agent/contextMemory/stubs';
 import { makeAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 
 import { type IAgentScopeHandle } from '#/_base/di/scope';
@@ -9,15 +10,13 @@ import { TestInstantiationService } from '#/_base/di/test';
 import { Event } from '#/_base/event';
 import { ILogService } from '#/_base/log/log';
 import { Error2, ErrorCodes } from '#/errors';
-import { IModelCatalog, type Model } from '#/llm-adapter/model/catalog';
+import { type Model } from '#/provider-catalog/model/catalog';
 import { stubLog } from '../../_base/log/stubs';
-import { stubFlag } from '../../app/flag/stubs';
 import { stubAgentContext } from '../../agent/agentContext/stubs';
-import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
 import type { ContextInjectionProvider, ContextInjectionResult } from '#/features/reminder/types';
 import { IAgentReminderService } from '#/features/reminder/reminderService';
 import { createReminderStub } from '../reminder/stubs';
-import { AgentContextMemoryService } from '#/agent/contextMemory/contextMemoryService';
+import { ContextSpliced } from '#/agent/contextMemory/contextEvents';
 import type { ContextMessage } from '#/agent/contextMemory/types';
 import { DEFAULT_SWARM_TIMEOUT_MS, SWARM_SECTION } from '#/features/swarm/configSection';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
@@ -31,16 +30,10 @@ import SWARM_MODE_ENTER_REMINDER from '../../../src/features/swarm/agent/enter-r
 import { swarmKey } from '#/features/swarm/swarmOps';
 import { AgentSwarmToolInputSchema } from '#/features/swarm/tools/agent-swarm/agent-swarm';
 import { AgentSwarmTool } from '#/features/swarm/tools/agent-swarm/agentSwarmTool';
-import {
-  FORK_EXPERIMENTAL_UNAVAILABLE,
-  FORK_WITH_MODEL_UNAVAILABLE,
-  FORK_WITH_RESUME_UNAVAILABLE,
-  FORK_WITH_TYPE_UNAVAILABLE,
-} from '#/session/subagent/spawn';
 import { ISessionSubagentService } from '#/session/subagent/subagent';
 import { SessionSubagentService } from '#/session/subagent/subagentService';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
-import { IWorkspaceInstanceManager } from '#/workspace/workspaceInstance/workspaceInstanceManager';
+import { IProjectInstanceManager } from '#/project/projectInstance/projectInstanceManager';
 import { IHostFileSystem } from '#/os/interface/hostFileSystem';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import { IAgentToolApprovalService } from '#/agent/toolApproval/toolApproval';
@@ -57,7 +50,6 @@ import { IAgentLoopService } from '#/agent/loop/loop';
 import { IConfigService } from '#/app/config/config';
 import { normalizeAgentProfile, type AgentProfile } from '#/app/agentProfileCatalog/agentProfileCatalog';
 import { ISessionAgentProfileCatalog } from '#/session/sessionAgentProfileCatalog/sessionAgentProfileCatalog';
-import { IAgentProfileService } from '#/agent/profile/profile';
 import { AppendLogStore } from '#/persistence/backends/node-fs/appendLogStore';
 import { InMemoryStorageService } from '#/persistence/backends/memory/inMemoryStorageService';
 import { IAppendLogStore } from '#/persistence/interface/appendLogStore';
@@ -76,9 +68,10 @@ import {
   restoreTestEventDispatcher,
   testWireScope,
 } from '../../wire/stubs';
-import { stubLoopWithHooks } from '../../agent/loop/stubs';
+import { stubLoopWithHooks, type StubLoop } from '../../agent/loop/stubs';
 import { stubToolExecutorEvents, type ToolExecutorEventStubs } from '../../agent/toolExecutor/stubs';
 import { createTestAgent } from '../../harness';
+import { IProviderCatalogService } from '#/provider-catalog/providerCatalogService';
 
 const signal = new AbortController().signal;
 
@@ -194,11 +187,11 @@ function stubCallerProfile(
     readonly modelAlias?: string;
     readonly thinkingLevel?: string;
   },
-): IAgentProfileService {
+): IAgentLoopService {
   return {
     _serviceBrand: undefined,
     data: () => data ?? { profileName: undefined },
-  } as unknown as IAgentProfileService;
+  } as unknown as IAgentLoopService;
 }
 
 const SWARM_MODEL_ALIASES: ReadonlySet<string> = new Set([
@@ -211,7 +204,7 @@ const SWARM_MODEL_ALIASES: ReadonlySet<string> = new Set([
 function realSubagents(
   catalog: ISessionAgentProfileCatalog,
   config: IConfigService,
-  callerProfile: IAgentProfileService,
+  callerProfile: IAgentLoopService,
 ): ISessionSubagentService {
   const caller = {
     _serviceBrand: undefined,
@@ -223,13 +216,13 @@ function realSubagents(
         thinkingLevel: data.thinkingLevel ?? 'off',
       };
     },
-  } as unknown as IAgentProfileService;
+  } as unknown as IAgentLoopService;
   const callerHandle = {
     id: 'main',
     kind: LifecycleScope.Agent,
     accessor: {
       get: (serviceId: unknown) =>
-        serviceId === IAgentProfileService ? caller : undefined,
+        serviceId === IAgentLoopService ? caller : undefined,
     },
     dispose: () => {},
   } as unknown as IAgentScopeHandle;
@@ -264,7 +257,7 @@ function realSubagents(
       }
       return { id: alias } as Model;
     },
-  } as unknown as IModelCatalog;
+  } as unknown as IProviderCatalogService;
   const sessionContext = { _serviceBrand: undefined, cwd: '/repo' } as unknown as ISessionContext;
   return new SessionSubagentService(
     agentLifecycle,
@@ -279,6 +272,7 @@ function realSubagents(
 describe('AgentSwarmService', () => {
   let disposables: DisposableStore;
   let ix: TestInstantiationService;
+  let loop: StubLoop;
   let executorEvents: ToolExecutorEventStubs;
   let permissionGateRan: boolean;
   let formatDenyMessage: Mock<(message: string) => string>;
@@ -295,10 +289,9 @@ describe('AgentSwarmService', () => {
       estimateMessages: () => 0,
       recordTruncation: () => {},
     } as unknown as ISessionTokenCountingService);
-    ix.set(IAgentContextMemoryService, new SyncDescriptor(AgentContextMemoryService));
     ix.stub(IFileSystemStorageService, new InMemoryStorageService());
     ix.set(IAppendLogStore, new SyncDescriptor(AppendLogStore));
-    const loop = stubLoopWithHooks();
+    loop = stubLoopWithHooks();
     ix.stub(IAgentLoopService, loop);
     ix.set(IAgentStateService, new AgentStateService());
     ix.set(IAgentToolRegistryService, new SyncDescriptor(AgentToolRegistryService));
@@ -311,8 +304,8 @@ describe('AgentSwarmService', () => {
     });
     ix.stub(IAgentReminderService, reminder);
     loop.hooks.onWillBeginStep.register('test-reminder', async ({ firstStepOfTurn }, next) => {
-      const context = ix.get(IAgentContextMemoryService);
-      const history = context.get();
+      const context = ix.get(IAgentLoopService);
+      const history = context.history();
       const positions = history.flatMap((message, index) =>
         message.origin?.kind === 'injection' && message.origin.variant === 'swarm_mode' ? [index] : [],
       );
@@ -333,11 +326,19 @@ describe('AgentSwarmService', () => {
             ? value
             : { content: value };
         if (typeof result.content === 'string') {
-          context.append({
+          const message: ContextMessage = {
             role: 'user',
             content: [{ type: 'text', text: wrapSystemReminder(result.content) }],
             origin: { kind: 'injection', variant: 'swarm_mode', disclosure: result.disclosure },
-          });
+          };
+          const start = context.history().length;
+          appendContext(context, message);
+          await ix.get(IEventDispatcher).dispatch(new ContextSpliced({
+            agentId: 'test-agent',
+            start,
+            deleteCount: 0,
+            messages: [message],
+          }));
         }
       }
       await next();
@@ -367,10 +368,25 @@ describe('AgentSwarmService', () => {
     ctx: ResolvedToolExecutionHookContext,
   ): Promise<BeforeExecuteDecision | undefined> {
     disposables.add(
-      executorEvents.executor.onBeforeExecuteTool(() => {
+      executorEvents.executor.registerLegacyStarting(() => {
         permissionGateRan = true;
       }),
     );
+    for (const hook of loop.batchStartingHooks) {
+      const decision = await hook({
+        turnId: ctx.turnId,
+        step: 0,
+        toolCalls: ctx.toolCalls,
+      }, ctx.signal);
+      if (decision?.blocked !== undefined) {
+        return {
+          veto: {
+            output: decision.blocked.message ?? decision.blocked.reason,
+            isError: true,
+          },
+        };
+      }
+    }
     return executorEvents.fireBeforeExecute(ctx);
   }
 
@@ -411,69 +427,88 @@ describe('AgentSwarmService', () => {
     ]);
   });
 
-  it('renders enter guidance when manual swarm mode becomes active', async () => {
+  it('delivers enter guidance at the first step after manual swarm mode becomes active', async () => {
     const swarm = ix.get(IAgentSwarmService);
-    const context = ix.get(IAgentContextMemoryService);
+    const context = ix.get(IAgentLoopService);
 
     swarm.enter('manual');
+    expect(context.history()).toHaveLength(0);
     await runInjectionBoundary(ix.get(IAgentLoopService));
 
-    const reminder = context.get().at(-1);
+    const reminder = context.history().at(-1);
     expect(reminder?.origin).toEqual({
       kind: 'injection',
       variant: 'swarm_mode',
       disclosure: { kind: 'swarm_mode', state: 'active' },
     });
-    expect(context.get()).toHaveLength(1);
+    expect(context.history()).toHaveLength(1);
   });
 
-  it('keeps one enter guidance when a later boundary sees the same active state', async () => {
+  it('delivers enter guidance only once while the same activation stays active', async () => {
     const swarm = ix.get(IAgentSwarmService);
-    const context = ix.get(IAgentContextMemoryService);
+    const context = ix.get(IAgentLoopService);
 
     swarm.enter('manual');
     await runInjectionBoundary(ix.get(IAgentLoopService));
     await runInjectionBoundary(ix.get(IAgentLoopService));
 
-    expect(context.get()).toHaveLength(1);
+    expect(context.history()).toHaveLength(1);
   });
 
-  it('removes trailing enter guidance when manual swarm mode becomes inactive', async () => {
+  it('keeps history on exit and delivers once for each new activation', async () => {
     const swarm = ix.get(IAgentSwarmService);
-    const context = ix.get(IAgentContextMemoryService);
+    const context = ix.get(IAgentLoopService);
 
     swarm.enter('manual');
     await runInjectionBoundary(ix.get(IAgentLoopService));
     swarm.exit();
     await runInjectionBoundary(ix.get(IAgentLoopService));
 
-    expect(context.get()).toHaveLength(0);
+    expect(context.history()).toHaveLength(1);
+    expect(context.history()[0]?.origin).toMatchObject({
+      kind: 'injection',
+      variant: 'swarm_mode',
+      disclosure: { kind: 'swarm_mode', state: 'active' },
+    });
+
+    swarm.enter('manual');
+    await runInjectionBoundary(ix.get(IAgentLoopService));
+
+    expect(context.history()).toHaveLength(2);
+    expect(context.history()[1]?.origin).toMatchObject({
+      kind: 'injection',
+      variant: 'swarm_mode',
+      disclosure: { kind: 'swarm_mode', state: 'active' },
+    });
+
+    await runInjectionBoundary(ix.get(IAgentLoopService));
+    expect(context.history()).toHaveLength(2);
   });
 
   it('keeps enter guidance when a later context message makes it non-trailing', async () => {
     const swarm = ix.get(IAgentSwarmService);
-    const context = ix.get(IAgentContextMemoryService);
+    const context = ix.get(IAgentLoopService);
 
     swarm.enter('manual');
     await runInjectionBoundary(ix.get(IAgentLoopService));
-    context.append({
+    appendContext(context,{
       role: 'user',
       content: [{ type: 'text', text: 'later prompt' }],
       origin: { kind: 'user' },
     });
     swarm.exit();
 
-    expect(context.get()).toHaveLength(2);
-    expect(context.get()[0]?.origin).toMatchObject({
+    expect(context.history()).toHaveLength(2);
+    expect(context.history()[0]?.origin).toMatchObject({
       kind: 'injection',
       variant: 'swarm_mode',
     });
-    expect(messageText(context.get()[1])).toBe('later prompt');
+    expect(messageText(context.history()[1])).toBe('later prompt');
   });
 
   it('refuses the tool trigger so only the user can turn swarm mode on', async () => {
     const swarm = ix.get(IAgentSwarmService);
-    const context = ix.get(IAgentContextMemoryService);
+    const context = ix.get(IAgentLoopService);
 
     expect(() => {
       swarm.enter('tool');
@@ -490,12 +525,12 @@ describe('AgentSwarmService', () => {
     expect(records).toEqual([]);
     expect(swarm.isActive).toBe(false);
     expect(telemetryTrack2).not.toHaveBeenCalled();
-    expect(context.get()).toHaveLength(0);
+    expect(context.history()).toHaveLength(0);
   });
 
   it('ignores tool-triggered entries that older versions recorded, on replay', async () => {
     const swarm = ix.get(IAgentSwarmService);
-    const context = ix.get(IAgentContextMemoryService);
+    const context = ix.get(IAgentLoopService);
     await restoreTestEventDispatcher(
       ix.get(IEventDispatcher),
       ix.get(IAppendLogStore),
@@ -506,7 +541,7 @@ describe('AgentSwarmService', () => {
     await runInjectionBoundary(ix.get(IAgentLoopService));
 
     expect(swarm.isActive).toBe(false);
-    expect(context.get()).toHaveLength(0);
+    expect(context.history()).toHaveLength(0);
 
     swarm.enter('manual');
 
@@ -515,66 +550,71 @@ describe('AgentSwarmService', () => {
 
   it('does not duplicate the enter guidance on resume while it is still live in history', async () => {
     const swarm = ix.get(IAgentSwarmService);
-    const context = ix.get(IAgentContextMemoryService);
+    const context = ix.get(IAgentLoopService);
     await restoreTestEventDispatcher(
       ix.get(IEventDispatcher),
       ix.get(IAppendLogStore),
       testWireScope('wire', 'swarm-test'),
       [
-        { type: 'context.append_message', message: swarmReminder(SWARM_MODE_ENTER_REMINDER) },
         { type: 'swarm_mode.enter', trigger: 'manual' },
+        { type: 'context.append_message', message: swarmReminder(SWARM_MODE_ENTER_REMINDER) },
       ],
     );
+    appendContext(context, swarmReminder(SWARM_MODE_ENTER_REMINDER));
 
+    await runInjectionBoundary(ix.get(IAgentLoopService));
     await runInjectionBoundary(ix.get(IAgentLoopService));
 
     expect(swarm.isActive).toBe(true);
-    expect(context.get()).toHaveLength(1);
+    expect(context.history()).toHaveLength(1);
   });
 
-  it('replays exit by removing a trailing enter reminder', async () => {
+  it('replays exit by preserving the enter reminder without injecting exit guidance', async () => {
     const swarm = ix.get(IAgentSwarmService);
-    const context = ix.get(IAgentContextMemoryService);
+    const context = ix.get(IAgentLoopService);
     await restoreTestEventDispatcher(
       ix.get(IEventDispatcher),
       ix.get(IAppendLogStore),
       testWireScope('wire', 'swarm-test'),
       [
-        { type: 'context.append_message', message: swarmReminder(SWARM_MODE_ENTER_REMINDER) },
         { type: 'swarm_mode.enter', trigger: 'manual' },
+        { type: 'context.append_message', message: swarmReminder(SWARM_MODE_ENTER_REMINDER) },
         { type: 'swarm_mode.exit' },
       ],
     );
+    appendContext(context, swarmReminder(SWARM_MODE_ENTER_REMINDER));
 
     await runInjectionBoundary(ix.get(IAgentLoopService));
 
     expect(swarm.isActive).toBe(false);
-    expect(context.get()).toHaveLength(0);
+    expect(context.history()).toHaveLength(1);
+    expect(messageText(context.history()[0])).toBe(wrapSystemReminder(SWARM_MODE_ENTER_REMINDER));
   });
 
-  it('derives the rendered state from the disclosure, not the reminder text', async () => {
+  it('delivers once after replay when a new activation is still pending', async () => {
     const swarm = ix.get(IAgentSwarmService);
-    const context = ix.get(IAgentContextMemoryService);
+    const context = ix.get(IAgentLoopService);
     await restoreTestEventDispatcher(
       ix.get(IEventDispatcher),
       ix.get(IAppendLogStore),
       testWireScope('wire', 'swarm-test'),
       [
-        {
-          type: 'context.append_message',
-          message: swarmReminder('outdated enter copy', {
-            kind: 'swarm_mode',
-            state: 'active',
-          }),
-        },
+        { type: 'swarm_mode.enter', trigger: 'manual' },
+        { type: 'context.append_message', message: swarmReminder(SWARM_MODE_ENTER_REMINDER) },
+        { type: 'swarm_mode.exit' },
         { type: 'swarm_mode.enter', trigger: 'manual' },
       ],
     );
+    appendContext(context, swarmReminder(SWARM_MODE_ENTER_REMINDER));
 
     await runInjectionBoundary(ix.get(IAgentLoopService));
 
     expect(swarm.isActive).toBe(true);
-    expect(context.get()).toHaveLength(1);
+    expect(context.history()).toHaveLength(2);
+    expect(messageText(context.history()[1])).toBe(wrapSystemReminder(SWARM_MODE_ENTER_REMINDER));
+
+    await runInjectionBoundary(ix.get(IAgentLoopService));
+    expect(context.history()).toHaveLength(2);
   });
 
   it('dispatch persists enter/exit records and replay rebuilds the trigger (silent)', async () => {
@@ -681,35 +721,44 @@ describe('AgentSwarmService', () => {
 });
 
 describe('swarm context reconciliation', () => {
-  it('renders the corrective exit again when undo removes the latest exit render', async () => {
+  it('delivers one reminder before the first request and preserves it across turns and exit', async () => {
     const ctx = createTestAgent();
     try {
       await ctx.restorePersisted();
       const swarm = ctx.get(IAgentSwarmService);
+      const reminders = () => ctx.contextData().history.filter(
+        (message) =>
+          message.origin?.kind === 'injection' && message.origin.variant === 'swarm_mode',
+      );
+      const guidance = 'The user may send tasks that require a large number of parallel subagents.';
+
       swarm.enter('manual');
+      expect(reminders()).toHaveLength(0);
       ctx.mockNextResponse({ type: 'text', text: 'first answer' });
       await ctx.rpc.prompt({ input: [{ type: 'text', text: 'first prompt' }] });
       await ctx.untilTurnEnd();
 
-      swarm.exit();
+      const firstInput = JSON.stringify(ctx.llmCalls.at(-1));
+      const reminderAt = firstInput.indexOf(guidance);
+      const promptAt = firstInput.indexOf('first prompt');
+      expect(promptAt).toBeGreaterThanOrEqual(0);
+      expect(reminderAt).toBeGreaterThan(promptAt);
+      expect(reminders()).toHaveLength(1);
+
       ctx.mockNextResponse({ type: 'text', text: 'second answer' });
       await ctx.rpc.prompt({ input: [{ type: 'text', text: 'second prompt' }] });
       await ctx.untilTurnEnd();
 
-      await ctx.undoHistory(1);
+      expect(JSON.stringify(ctx.llmCalls.at(-1)).split(guidance)).toHaveLength(2);
+      expect(reminders()).toHaveLength(1);
+
+      swarm.exit();
       ctx.mockNextResponse({ type: 'text', text: 'third answer' });
       await ctx.rpc.prompt({ input: [{ type: 'text', text: 'third prompt' }] });
       await ctx.untilTurnEnd();
 
-      const reminders = ctx.contextData().history.filter(
-        (message) =>
-          message.origin?.kind === 'injection' && message.origin.variant === 'swarm_mode',
-      );
-      const latest = reminders.at(-1);
-      const text = latest?.content
-        .map((part) => (part.type === 'text' ? part.text : ''))
-        .join('');
-      expect(text).toContain('Swarm Mode has ended.');
+      expect(JSON.stringify(ctx.llmCalls.at(-1))).not.toContain('Swarm Mode has ended.');
+      expect(reminders()).toHaveLength(1);
     } finally {
       await ctx.dispose();
     }
@@ -761,7 +810,7 @@ describe('AgentSwarmTool', () => {
       ]),
     });
     const swarmMode = mockSwarmMode();
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), swarmMode, stubConfig({ defaultModel: 'provider/fast', models: { 'provider/fast': 'fast and cheap', 'provider/smart': 'hard tasks' } }), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig({ defaultModel: 'provider/fast', models: { 'provider/fast': 'fast and cheap', 'provider/smart': 'hard tasks' } }), stubCallerProfile()), stubCallerProfile());
+    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), swarmMode, stubConfig({ defaultModel: 'provider/fast', models: { 'provider/fast': 'fast and cheap', 'provider/smart': 'hard tasks' } }), realSubagents(stubSwarmCatalog(), stubConfig({ defaultModel: 'provider/fast', models: { 'provider/fast': 'fast and cheap', 'provider/smart': 'hard tasks' } }), stubCallerProfile()));
     const input = {
       description: 'Review files',
       prompt_template: 'Review {{item}}',
@@ -824,7 +873,7 @@ describe('AgentSwarmTool', () => {
         runInBackground: false,
         signal,
         timeout: DEFAULT_SWARM_TIMEOUT_MS,
-        plan: { profileName: 'explore', model: 'provider/fast', modelSource: 'secondary_pool', thinking: undefined, fork: false },
+        plan: { profileName: 'explore', model: 'provider/fast', modelSource: 'secondary_pool', thinking: undefined },
       },
       {
         kind: 'spawn',
@@ -843,7 +892,7 @@ describe('AgentSwarmTool', () => {
         runInBackground: false,
         signal,
         timeout: DEFAULT_SWARM_TIMEOUT_MS,
-        plan: { profileName: 'explore', model: 'provider/fast', modelSource: 'secondary_pool', thinking: undefined, fork: false },
+        plan: { profileName: 'explore', model: 'provider/fast', modelSource: 'secondary_pool', thinking: undefined },
       },
     ] }));
     expect(result.output).toBe(
@@ -860,7 +909,7 @@ describe('AgentSwarmTool', () => {
 
   it('does not expose permission rule argument matching', () => {
     const host = mockSwarmHost();
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()), stubCallerProfile());
+    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()));
     const execution = tool.resolveExecution({
       description: 'Review files',
       prompt_template: 'Review {{item}}',
@@ -876,7 +925,7 @@ describe('AgentSwarmTool', () => {
   it('rejects the call without starting subagents while swarm mode is off', async () => {
     const host = mockSwarmHost();
     const swarmMode = mockSwarmMode(false);
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), swarmMode, stubConfig(), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()), stubCallerProfile());
+    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), swarmMode, stubConfig(), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()));
 
     const result = await executeTool(
       tool,
@@ -904,7 +953,7 @@ describe('AgentSwarmTool', () => {
   it('rejects the call when swarm mode turns off before it executes', async () => {
     const host = mockSwarmHost();
     const swarmMode = mockSwarmMode();
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), swarmMode, stubConfig(), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()), stubCallerProfile());
+    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), swarmMode, stubConfig(), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()));
     const execution = tool.resolveExecution({
       description: 'Review files',
       prompt_template: 'Review {{item}}',
@@ -922,7 +971,7 @@ describe('AgentSwarmTool', () => {
 
   it('description documents the {{item}} placeholder', () => {
     const host = mockSwarmHost();
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()), stubCallerProfile());
+    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()));
     expect(tool.description).toContain('{{item}}');
   });
 
@@ -939,13 +988,11 @@ describe('AgentSwarmTool', () => {
       makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }),
       mockSwarmMode(),
       stubConfig(),
-      stubFlag(true),
       realSubagents(
         stubSwarmCatalog(caller),
         stubConfig(),
         stubCallerProfile({ profileName: 'deleted-profile', subagents: ['explore'] }),
       ),
-      stubCallerProfile({ profileName: 'deleted-profile', subagents: ['explore'] }),
     );
 
     const result = await executeTool(
@@ -1009,7 +1056,7 @@ describe('AgentSwarmTool', () => {
 
     for (const testCase of cases) {
       const host = mockSwarmHost();
-      const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()), stubCallerProfile());
+      const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()));
 
       const result = await executeTool(tool, context(testCase.input));
 
@@ -1042,7 +1089,7 @@ describe('AgentSwarmTool', () => {
       async ({ agentId }: { readonly agentId: string }) => persistedItems[agentId],
     );
     const host = mockSwarmHost({ run, getSwarmItem });
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()), stubCallerProfile());
+    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()));
     const input = {
       description: 'Finish review',
       subagent_type: 'explore',
@@ -1130,7 +1177,7 @@ describe('AgentSwarmTool', () => {
         runInBackground: false,
         signal,
         timeout: DEFAULT_SWARM_TIMEOUT_MS,
-        plan: { profileName: 'explore', model: 'mock-model', modelSource: 'inherited', thinking: 'off', fork: false },
+        plan: { profileName: 'explore', model: 'mock-model', modelSource: 'inherited', thinking: 'off' },
       },
     ] }));
     expect(result.output).toBe(
@@ -1163,7 +1210,7 @@ describe('AgentSwarmTool', () => {
     );
     const getSwarmItem = vi.fn(async () => 'src/old-a.ts');
     const host = mockSwarmHost({ run, getSwarmItem });
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()), stubCallerProfile());
+    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()));
     const input = {
       description: 'Resume review',
       resume_agent_ids: {
@@ -1226,7 +1273,7 @@ describe('AgentSwarmTool', () => {
         },
       ]),
     });
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()), stubCallerProfile());
+    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()));
 
     const result = await executeTool(
       tool,
@@ -1252,7 +1299,7 @@ describe('AgentSwarmTool', () => {
 
   it('passes the configured swarm timeout to swarm tasks', async () => {
     const host = mockSwarmHost();
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig({ timeoutMs: 5_000 }), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig({ timeoutMs: 5_000 }), stubCallerProfile()), stubCallerProfile());
+    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig({ timeoutMs: 5_000 }), realSubagents(stubSwarmCatalog(), stubConfig({ timeoutMs: 5_000 }), stubCallerProfile()));
 
     await executeTool(
       tool,
@@ -1280,7 +1327,7 @@ describe('AgentSwarmTool', () => {
       get: (section: string) =>
         section === SWARM_SECTION ? { timeoutMs: 5_000 } : { timeoutMs: 1_000 },
     } as unknown as IConfigService;
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), sectionAwareConfig, stubFlag(true), realSubagents(stubSwarmCatalog(), sectionAwareConfig, stubCallerProfile()), stubCallerProfile());
+    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), sectionAwareConfig, realSubagents(stubSwarmCatalog(), sectionAwareConfig, stubCallerProfile()));
 
     await executeTool(
       tool,
@@ -1303,7 +1350,7 @@ describe('AgentSwarmTool', () => {
 
   it('resolves spawn task plans from the configured model pool default', async () => {
     const host = mockSwarmHost();
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig({ defaultModel: 'provider/fast', models: { 'provider/fast': 'fast and cheap', 'provider/smart': 'hard tasks' } }), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig({ defaultModel: 'provider/fast', models: { 'provider/fast': 'fast and cheap', 'provider/smart': 'hard tasks' } }), stubCallerProfile({ modelAlias: 'main-model', thinkingLevel: 'high' })), stubCallerProfile({ modelAlias: 'main-model', thinkingLevel: 'high' }));
+    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig({ defaultModel: 'provider/fast', models: { 'provider/fast': 'fast and cheap', 'provider/smart': 'hard tasks' } }), realSubagents(stubSwarmCatalog(), stubConfig({ defaultModel: 'provider/fast', models: { 'provider/fast': 'fast and cheap', 'provider/smart': 'hard tasks' } }), stubCallerProfile({ modelAlias: 'main-model', thinkingLevel: 'high' })));
 
     await executeTool(
       tool,
@@ -1318,10 +1365,10 @@ describe('AgentSwarmTool', () => {
       expect.objectContaining({
         tasks: [
           expect.objectContaining({
-            plan: { profileName: 'coder', model: 'provider/fast', modelSource: 'secondary_pool', thinking: undefined, fork: false },
+            plan: { profileName: 'coder', model: 'provider/fast', modelSource: 'secondary_pool', thinking: undefined },
           }),
           expect.objectContaining({
-            plan: { profileName: 'coder', model: 'provider/fast', modelSource: 'secondary_pool', thinking: undefined, fork: false },
+            plan: { profileName: 'coder', model: 'provider/fast', modelSource: 'secondary_pool', thinking: undefined },
           }),
         ],
       }),
@@ -1330,7 +1377,7 @@ describe('AgentSwarmTool', () => {
 
   it('runs on the main model only when the pool lists it explicitly', async () => {
     const host = mockSwarmHost();
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig({ defaultModel: 'provider/fast', models: { 'provider/fast': 'fast and cheap', 'main-model': 'hard tasks' } }), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig({ defaultModel: 'provider/fast', models: { 'provider/fast': 'fast and cheap', 'main-model': 'hard tasks' } }), stubCallerProfile({ modelAlias: 'main-model', thinkingLevel: 'high' })), stubCallerProfile({ modelAlias: 'main-model', thinkingLevel: 'high' }));
+    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig({ defaultModel: 'provider/fast', models: { 'provider/fast': 'fast and cheap', 'main-model': 'hard tasks' } }), realSubagents(stubSwarmCatalog(), stubConfig({ defaultModel: 'provider/fast', models: { 'provider/fast': 'fast and cheap', 'main-model': 'hard tasks' } }), stubCallerProfile({ modelAlias: 'main-model', thinkingLevel: 'high' })));
 
     await executeTool(
       tool,
@@ -1346,27 +1393,27 @@ describe('AgentSwarmTool', () => {
       expect.objectContaining({
         tasks: [
           expect.objectContaining({
-            plan: { profileName: 'coder', model: 'main-model', modelSource: 'secondary_pool', thinking: undefined, fork: false },
+            plan: { profileName: 'coder', model: 'main-model', modelSource: 'secondary_pool', thinking: undefined },
           }),
           expect.objectContaining({
-            plan: { profileName: 'coder', model: 'main-model', modelSource: 'secondary_pool', thinking: undefined, fork: false },
+            plan: { profileName: 'coder', model: 'main-model', modelSource: 'secondary_pool', thinking: undefined },
           }),
         ],
       }),
     );
   });
 
-  it('advertises the configured pool in the description only when configured', async () => {
+  it('keeps model in parameters and omits Available models from description whether or not a pool is configured', () => {
     const host = mockSwarmHost();
-    const configured = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig({ defaultModel: 'provider/fast', models: { 'provider/fast': 'fast and cheap', 'main-model': 'the main model' } }), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig({ defaultModel: 'provider/fast', models: { 'provider/fast': 'fast and cheap', 'main-model': 'the main model' } }), stubCallerProfile({ modelAlias: 'main-model' })), stubCallerProfile({ modelAlias: 'main-model' }));
+    const configured = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig({ defaultModel: 'provider/fast', models: { 'provider/fast': 'fast and cheap', 'main-model': 'the main model' } }), realSubagents(stubSwarmCatalog(), stubConfig({ defaultModel: 'provider/fast', models: { 'provider/fast': 'fast and cheap', 'main-model': 'the main model' } }), stubCallerProfile({ modelAlias: 'main-model' })));
 
-    expect(configured.description).toContain(
-      'Available models (pass via model): provider/fast [default], main-model.',
-    );
+    expect(configured.description).not.toContain('Available models');
+    expect((configured.parameters['properties'] as Record<string, unknown>)['model']).toBeDefined();
 
-    const unconfigured = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile({ modelAlias: 'main-model' })), stubCallerProfile({ modelAlias: 'main-model' }));
+    const unconfigured = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile({ modelAlias: 'main-model' })));
 
     expect(unconfigured.description).not.toContain('Available models');
+    expect((unconfigured.parameters['properties'] as Record<string, unknown>)['model']).toBeDefined();
   });
 
   it('omits resume hint when incomplete subagents have no agent ids', async () => {
@@ -1384,7 +1431,7 @@ describe('AgentSwarmTool', () => {
         },
       ]),
     });
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()), stubCallerProfile());
+    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()));
 
     const result = await executeTool(
       tool,
@@ -1431,7 +1478,7 @@ describe('AgentSwarmTool', () => {
         },
       ]),
     });
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()), stubCallerProfile());
+    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()));
 
     const result = await executeTool(
       tool,
@@ -1456,112 +1503,4 @@ describe('AgentSwarmTool', () => {
     expect(result.isError).toBeUndefined();
   });
 
-  it('rejects fork combined with resume_agent_ids', async () => {
-    const host = mockSwarmHost();
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()), stubCallerProfile());
-
-    const result = await executeTool(
-      tool,
-      context({
-        description: 'Continue review',
-        resume_agent_ids: { 'agent-old-1': 'Continue previous review A' },
-        fork: true,
-      }),
-    );
-
-    expect(result).toMatchObject({ isError: true, output: FORK_WITH_RESUME_UNAVAILABLE });
-    expect(host.swarmService.run).not.toHaveBeenCalled();
-  });
-
-  it('rejects fork with a different subagent type', async () => {
-    const host = mockSwarmHost();
-    const callerProfile = stubCallerProfile({ profileName: 'orchestrator' });
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig(), callerProfile), callerProfile);
-
-    const result = await executeTool(
-      tool,
-      context({
-        description: 'Review files',
-        prompt_template: 'Review {{item}}',
-        items: ['src/a.ts', 'src/b.ts'],
-        subagent_type: 'coder',
-        fork: true,
-      }),
-    );
-
-    expect(result).toMatchObject({ isError: true, output: FORK_WITH_TYPE_UNAVAILABLE });
-    expect(host.swarmService.run).not.toHaveBeenCalled();
-  });
-
-  it('rejects fork with a model override', async () => {
-    const host = mockSwarmHost();
-    const callerProfile = stubCallerProfile({ profileName: 'orchestrator', modelAlias: 'main-model' });
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig(), callerProfile), callerProfile);
-
-    const result = await executeTool(
-      tool,
-      context({
-        description: 'Review files',
-        prompt_template: 'Review {{item}}',
-        items: ['src/a.ts', 'src/b.ts'],
-        model: 'provider/fast',
-        fork: true,
-      }),
-    );
-
-    expect(result).toMatchObject({ isError: true, output: FORK_WITH_MODEL_UNAVAILABLE });
-    expect(host.swarmService.run).not.toHaveBeenCalled();
-  });
-
-  it('rejects fork while the subagent_fork experimental flag is off', async () => {
-    const host = mockSwarmHost();
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), stubFlag(false), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()), stubCallerProfile());
-
-    const result = await executeTool(
-      tool,
-      context({
-        description: 'Review files',
-        prompt_template: 'Review {{item}}',
-        items: ['src/a.ts', 'src/b.ts'],
-        fork: true,
-      }),
-    );
-
-    expect(result).toMatchObject({ isError: true, output: FORK_EXPERIMENTAL_UNAVAILABLE });
-    expect(host.swarmService.run).not.toHaveBeenCalled();
-  });
-
-  it('spawns item subagents with a fork plan when fork is true', async () => {
-    const host = mockSwarmHost();
-    const callerProfile = stubCallerProfile({
-      profileName: 'orchestrator',
-      modelAlias: 'main-model',
-      thinkingLevel: 'high',
-    });
-    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), stubFlag(true), realSubagents(stubSwarmCatalog(), stubConfig(), callerProfile), callerProfile);
-
-    const result = await executeTool(
-      tool,
-      context({
-        description: 'Review files',
-        prompt_template: 'Review {{item}}',
-        items: ['src/a.ts', 'src/b.ts'],
-        fork: true,
-      }),
-    );
-
-    expect(result.isError).toBeUndefined();
-    expect(host.swarmService.run).toHaveBeenCalledWith(
-      expect.objectContaining({
-        tasks: [
-          expect.objectContaining({
-            plan: { profileName: 'orchestrator', model: 'main-model', modelSource: 'inherited', thinking: 'high', fork: true },
-          }),
-          expect.objectContaining({
-            plan: { profileName: 'orchestrator', model: 'main-model', modelSource: 'inherited', thinking: 'high', fork: true },
-          }),
-        ],
-      }),
-    );
-  });
 });

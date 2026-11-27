@@ -2,11 +2,9 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import type { AgentContext } from '#/agent/agentContext/agentContext';
-import { IAgentProfileService } from '#/agent/profile/profile';
+import { IAgentLoopService } from '#/agent/loop/loop';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentPermissionModeService } from '#/agent/permissionMode/permissionMode';
-import { IAgentTaskService } from '#/agent/task/task';
-import { isAgentTaskTerminal } from '#/agent/task/taskService';
 import {
   GitError,
   MISSIONS_DIR,
@@ -25,7 +23,6 @@ import {
 import { IAgentTowerService, TOWER_WORKER_PROFILE } from '#/features/tower/tower';
 import { ITowerRateLimitService } from '#/features/tower/towerRateLimit';
 import { IConfigService } from '#/app/config/config';
-import { IModelCatalog } from '#/llm-adapter/model/catalog';
 import { toInputJsonSchema } from '#/tool/input-schema';
 import {
   type ExecutableToolContext,
@@ -36,27 +33,24 @@ import { IAgentLifecycleService, MAIN_AGENT_ID } from '#/session/agentLifecycle/
 import { subagentLabels } from '#/session/agentLifecycle/subagentMetadata';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import {
-  buildSubagentModelDescriptions,
-  exposesSubagentModelChoice,
   resolveSubagentBinding,
   resolveSubagentThinking,
   resolveSubagentTimeoutMs,
-  stripSubagentModelParameter,
   wrapSubagentModelError,
 } from '#/session/subagent/configSection';
 import { emitAgentRunSpawned, mirrorAgentRun } from '#/session/subagent/mirrorAgentRun';
 import { ISessionSubagentService } from '#/session/subagent/subagent';
 
-import { SubagentTask, type SubagentHandle } from '#/agent/tools/agent/subagent-task';
+import type { SubagentHandle } from '#/agent/tools/agent/agentTool';
 
 import { newTowerStore, TOWER_MAIN_AGENT_ONLY, TOWER_MODE_USER_ENABLED_ONLY } from '../support';
 import { ITowerSpawnTool, TowerSpawnToolInputSchema, type TowerSpawnToolInput } from './spawn';
 import DESCRIPTION from './spawn.md?raw';
+import { IProviderCatalogService } from '#/provider-catalog/providerCatalogService';
 
 type SubagentBinding = ReturnType<typeof resolveSubagentBinding>;
 
 const TOWER_SPAWN_PARAMETERS = toInputJsonSchema(TowerSpawnToolInputSchema);
-const TOWER_SPAWN_PARAMETERS_NO_MODEL = stripSubagentModelParameter(TOWER_SPAWN_PARAMETERS);
 const REVIEW_REQUEST_SCAN_LIMIT = 50;
 const REVIEW_HISTORY_ROUNDS = 5;
 const REVIEW_EXCERPT_MAX_CHARS = 8000;
@@ -69,6 +63,17 @@ function truncateSection(text: string, maxChars: number): string {
 async function reviewExcerpt(store: TowerStore, file: string): Promise<string> {
   const { body } = parseFrontmatter(await readFile(store.abs(file), 'utf8'));
   return truncateSection(body.trim(), REVIEW_EXCERPT_MAX_CHARS);
+}
+
+function resolveSpawnBinding(
+  config: IConfigService,
+  args: TowerSpawnToolInput,
+  own: { modelAlias: string; thinkingLevel: string },
+): SubagentBinding {
+  if (args.kind === 'reviewer' && args.model === undefined) {
+    return { model: own.modelAlias, thinking: own.thinkingLevel, modelSource: 'inherited' };
+  }
+  return resolveSubagentBinding(config, own, args.model);
 }
 
 async function findCompletionReport(
@@ -86,14 +91,11 @@ export class TowerSpawnTool implements ITowerSpawnTool {
   readonly name = 'TowerSpawn' as const;
 
   get description(): string {
-    const modelLines = buildSubagentModelDescriptions(this.config);
-    return modelLines === undefined ? DESCRIPTION : `${DESCRIPTION}\n\n${modelLines}`;
+    return DESCRIPTION;
   }
 
   get parameters(): Record<string, unknown> {
-    return exposesSubagentModelChoice(this.config)
-      ? TOWER_SPAWN_PARAMETERS
-      : TOWER_SPAWN_PARAMETERS_NO_MODEL;
+    return TOWER_SPAWN_PARAMETERS;
   }
 
   private readonly callerAgentId: string;
@@ -105,10 +107,9 @@ export class TowerSpawnTool implements ITowerSpawnTool {
     @IAgentScopeContext scopeContext: IAgentScopeContext,
     @IAgentLifecycleService private readonly agentLifecycle: IAgentLifecycleService,
     @ISessionSubagentService private readonly subagents: ISessionSubagentService,
-    @IAgentTaskService private readonly tasks: IAgentTaskService,
-    @IAgentProfileService private readonly profile: IAgentProfileService,
+    @IAgentLoopService private readonly profile: IAgentLoopService,
     @IConfigService private readonly config: IConfigService,
-    @IModelCatalog private readonly modelCatalog: IModelCatalog,
+    @IProviderCatalogService private readonly modelCatalog: IProviderCatalogService,
   ) {
     this.callerAgentId = scopeContext.agentId;
   }
@@ -120,10 +121,17 @@ export class TowerSpawnTool implements ITowerSpawnTool {
         output: TOWER_MAIN_AGENT_ONLY,
       };
     }
+    let stop: ((context: {
+      readonly reason: unknown;
+      readonly abandon: (result?: ExecutableToolResult) => void;
+    }) => void) | undefined;
     return {
       description: `Spawning tower ${args.kind} "${args.name}"`,
       approvalRule: this.name,
-      execute: (ctx) => this.execution(args, ctx),
+      stopping: (context) => stop?.(context),
+      execute: (ctx) => this.execution(args, ctx, (next) => {
+        stop = next;
+      }),
     };
   }
 
@@ -133,8 +141,13 @@ export class TowerSpawnTool implements ITowerSpawnTool {
 
   private async execution(
     args: TowerSpawnToolInput,
-    { toolCallId }: ExecutableToolContext,
+    ctx: ExecutableToolContext,
+    setStop: (stop: (context: {
+      readonly reason: unknown;
+      readonly abandon: (result?: ExecutableToolResult) => void;
+    }) => void) => void,
   ): Promise<ExecutableToolResult> {
+    const { toolCallId, signal, taskId = toolCallId, write, set, detach, onDetach } = ctx;
     let pendingSpawnAbort: AbortController | undefined;
     try {
       if (!this.tower.isActive) {
@@ -213,11 +226,10 @@ export class TowerSpawnTool implements ITowerSpawnTool {
         binding =
           own.modelAlias === undefined
             ? undefined
-            : resolveSubagentBinding(
-                this.config,
-                { modelAlias: own.modelAlias, thinkingLevel: own.thinkingLevel },
-                args.model,
-              );
+            : resolveSpawnBinding(this.config, args, {
+                modelAlias: own.modelAlias,
+                thinkingLevel: own.thinkingLevel,
+              });
       } catch (error) {
         return {
           output: error instanceof Error ? error.message : String(error),
@@ -274,6 +286,11 @@ export class TowerSpawnTool implements ITowerSpawnTool {
         let slotHeld = true;
         try {
           const controller = new AbortController();
+          const abortBeforeStart = (): void => {
+            controller.abort(signal.reason);
+          };
+          if (signal.aborted) abortBeforeStart();
+          else signal.addEventListener('abort', abortBeforeStart, { once: true });
           let handle: SubagentHandle;
           try {
             handle = await this.launch(prompt, description, toolCallId, controller, binding);
@@ -282,29 +299,83 @@ export class TowerSpawnTool implements ITowerSpawnTool {
               output: `tower spawn failed: ${error instanceof Error ? error.message : String(error)}`,
               isError: true,
             };
-          }
-
-          let taskId: string;
-          try {
-            taskId = this.tasks.registerTask(new SubagentTask(handle, description, controller), {
-              detached: true,
-              timeoutMs: resolveSubagentTimeoutMs(this.config),
-              signal: undefined,
-            });
-          } catch (error) {
-            controller.abort();
-            void handle.completion.catch(() => {});
-            return {
-              output: error instanceof Error ? error.message : String(error),
-              isError: true,
-            };
+          } finally {
+            signal.removeEventListener('abort', abortBeforeStart);
           }
           pendingSpawnAbort = controller;
-          void handle.completion
-            .catch(() => {})
-            .finally(() => {
-              this.rateLimit.release();
+
+          const timeoutMs = resolveSubagentTimeoutMs(this.config);
+          let timedOut = false;
+          let stopReason: string | undefined;
+          let forceHandle: ReturnType<typeof setTimeout> | undefined;
+          const setFields = (): void => {
+            set?.({
+              task: {
+                kind: 'agent',
+                description,
+                agentId: handle.agentId,
+                subagentType: handle.profileName,
+                parentToolCallId: toolCallId,
+                model: handle.model,
+                thinkingEffort: handle.thinkingEffort,
+                timeoutMs,
+                timedOut: timedOut || undefined,
+                stopReason,
+              },
             });
+          };
+          setFields();
+          const timeoutHandle =
+            timeoutMs > 0
+              ? setTimeout(() => {
+                  timedOut = true;
+                  stopReason = 'Timed out';
+                  controller.abort(stopReason);
+                }, timeoutMs)
+              : undefined;
+          timeoutHandle?.unref?.();
+          setStop(({ reason, abandon }) => {
+            stopReason = typeof reason === 'string' ? reason : reason instanceof Error ? reason.message : undefined;
+            controller.abort(reason);
+            forceHandle = setTimeout(() => {
+              setFields();
+              abandon({ output: stopReason ?? 'Tower agent stopped', isError: true });
+            }, 5_000);
+            forceHandle.unref?.();
+          });
+
+          let terminal: {
+            readonly status: 'completed' | 'failed' | 'timed_out' | 'killed';
+            readonly stopReason?: string;
+          } | undefined;
+          const requestAbort = (): void => {
+            controller.abort(signal.reason);
+          };
+          if (signal.aborted) requestAbort();
+          else signal.addEventListener('abort', requestAbort, { once: true });
+          const completion = handle.completion.then((outcome) => {
+            write?.(outcome.result);
+            return outcome;
+          }).finally(() => {
+            signal.removeEventListener('abort', requestAbort);
+          });
+          const settled = completion.then(
+            (outcome): ExecutableToolResult => {
+              terminal = { status: 'completed' };
+              setFields();
+              return { output: outcome.result };
+            },
+            (error: unknown): ExecutableToolResult => {
+              const status = timedOut ? 'timed_out' : signal.aborted ? 'killed' : 'failed';
+              stopReason ??= error instanceof Error ? error.message : String(error);
+              terminal = { status, stopReason };
+              setFields();
+              return { output: stopReason, isError: true };
+            },
+          );
+          void settled.finally(() => {
+            this.rateLimit.release();
+          });
           slotHeld = false;
 
           await store.registerSpawnedAgent(
@@ -322,16 +393,11 @@ export class TowerSpawnTool implements ITowerSpawnTool {
             },
             mission === undefined ? undefined : { id: mission.id, owner: args.name },
           );
-          const settled = this.tasks.getTask(taskId);
-          if (
-            settled !== undefined &&
-            isAgentTaskTerminal(settled.status) &&
-            settled.status !== 'completed'
-          ) {
+          if (terminal !== undefined && terminal.status !== 'completed') {
             await store.markAgentDied(
               handle.agentId,
-              settled.status,
-              settled.stopReason,
+              terminal.status,
+              terminal.stopReason,
               this.sessionContext.sessionId,
             );
           }
@@ -351,28 +417,34 @@ export class TowerSpawnTool implements ITowerSpawnTool {
               : undefined,
           );
 
-          return {
-            output: [
-              `name: ${args.name}`,
-              `kind: ${args.kind}`,
-              `agent_id: ${handle.agentId}`,
-              `task_id: ${taskId}`,
-              'status: running',
-              ...(binding !== undefined ? [`model: ${binding.model}`] : []),
-              ...(mission !== undefined
-                ? [
-                    `mission: ${mission.id} — ${mission.title}`,
-                    `branch: ${mission.branch}`,
-                    `worktree: ${store.abs(join(WORKTREES_DIR, mission.worktree))}`,
-                  ]
-                : [`review_target: ${reviewTarget ?? ''}`]),
-              ...notes,
-              '',
-              args.kind === 'worker'
-                ? `The worker runs detached in the background; its completion arrives as a notification. Use TowerInbox/TowerStatus only when a decision needs them. If it dies, diagnose first: check why it died (the died entry's status/reason, its task state) before reviving. Resume with Agent(resume="${handle.agentId}", run_in_background=true, prompt="...") (foreground only when background task tools are unavailable) or reassign its work only for a transient cause (lost contact, timeout, OOM); a systematic cause (code or environment defect) is fixed or escalated to the human before any revive. A user-stopped worker is never resumed, reassigned, or replaced.`
-                : 'The reviewer runs detached in the background; its completion arrives as a notification. If it dies, diagnose first: check the death status/reason and task state. A reviewer is one-shot — do not resume it or another roster agent; after diagnosis, spawn a fresh reviewer only if the mission still needs one. A user-stopped reviewer is never replaced.',
-            ].join('\n'),
-          };
+          const acknowledgement = [
+            `name: ${args.name}`,
+            `kind: ${args.kind}`,
+            `agent_id: ${handle.agentId}`,
+            `task_id: ${taskId}`,
+            'status: running',
+            ...(binding !== undefined ? [`model: ${binding.model}`] : []),
+            ...(mission !== undefined
+              ? [
+                  `mission: ${mission.id} — ${mission.title}`,
+                  `branch: ${mission.branch}`,
+                  `worktree: ${store.abs(join(WORKTREES_DIR, mission.worktree))}`,
+                ]
+              : [`review_target: ${reviewTarget ?? ''}`]),
+            ...notes,
+            '',
+            args.kind === 'worker'
+              ? `The worker runs detached in the background; its completion arrives as a notification. Use TowerInbox/TowerStatus only when a decision needs them. If it dies, diagnose first: check why it died (the died entry's status/reason, its task state) before reviving. Resume with Agent(resume="${handle.agentId}", run_in_background=true, prompt="...") (foreground only when background task tools are unavailable) or reassign its work only for a transient cause (lost contact, timeout, OOM); a systematic cause (code or environment defect) is fixed or escalated to the human before any revive. A user-stopped worker is never resumed, reassigned, or replaced.`
+              : 'The reviewer runs detached in the background; its completion arrives as a notification. If it dies, diagnose first: check the death status/reason and task state. A reviewer is one-shot — do not resume it or another roster agent; after diagnosis, spawn a fresh reviewer only if the mission still needs one. A user-stopped reviewer is never replaced.',
+          ].join('\n');
+          onDetach?.(() => ({ content: [{ type: 'text', text: acknowledgement }] }));
+          detach?.(acknowledgement);
+          try {
+            return await settled;
+          } finally {
+            if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+            if (forceHandle !== undefined) clearTimeout(forceHandle);
+          }
         } finally {
           if (slotHeld) this.rateLimit.release();
         }
@@ -440,12 +512,14 @@ export class TowerSpawnTool implements ITowerSpawnTool {
         controller.abort(reason);
       },
     });
+    const completion = mirrored.then((r) => ({ result: r.summary, usage: r.usage }));
+    void completion.catch(() => {});
     return {
       agentId,
       profileName: TOWER_WORKER_PROFILE,
       model: binding?.model,
-      thinkingEffort: created.accessor.get(IAgentProfileService).getEffectiveThinkingLevel(),
-      completion: mirrored.then((r) => ({ result: r.summary, usage: r.usage })),
+      thinkingEffort: created.accessor.get(IAgentLoopService).getEffectiveThinkingLevel(),
+      completion,
     };
   }
 
@@ -564,7 +638,7 @@ export class TowerSpawnTool implements ITowerSpawnTool {
       checklist +
       `# When done — TowerReview is the only mandatory protocol step\n` +
       (targetMission?.kind === 'artifact'
-        ? `1. Submit your verdict with TowerReview: { target: "${target}", status: "clean" | "p1-Nitems" | "p2-Nitems", merge: "merge" | "fix-then-merge" | "hold", findings, checks, decision }. This independent review is advisory only: it cannot replace explicit human acceptance recorded by reviewer=tower on the exact branch tip. Standard review-result notifications are stored automatically — do not send a second manual TowerSend.\n`
+        ? `1. Submit your verdict with TowerReview: { target: "${target}", status: "clean" | "p1-Nitems" | "p2-Nitems", merge: "merge" | "fix-then-merge" | "hold", findings, checks, decision }. This independent review is advisory only: it cannot replace artifact acceptance recorded by reviewer=tower on the exact branch tip. Standard review-result notifications are stored automatically — do not send a second manual TowerSend.\n`
         : `1. Submit your verdict with TowerReview: { target: "${target}", status: "clean" | "p1-Nitems" | "p2-Nitems", merge: "merge" | "fix-then-merge" | "hold", findings, checks, decision }. Only a clean review with merge verdict "merge" on the exact branch tip lets the tower merge. Standard review-result notifications are stored automatically — do not send a second manual TowerSend.\n`) +
       'Then finish with a structured summary of the review.' +
       extra

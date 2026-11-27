@@ -13,7 +13,6 @@ describe('fork-updater', () => {
     const script = resolveForkUpdateScript({
       KIMI_FORK_UPDATE_SCRIPT: '/tmp/nonexistent-update-script-12345.sh',
     });
-    // In our test environment, if fallback paths exist in /media they might match, otherwise undefined
     if (script !== undefined) {
       expect(script).toBeTruthy();
     }

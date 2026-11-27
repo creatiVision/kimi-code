@@ -106,7 +106,6 @@ describe('skill-group-tree', () => {
       skillRoots: ['/home/user/.kimi/skills'],
     });
 
-    // Multi-level folder skill creates cv -> ops -> semaphore
     const cvNode = findGroupNode(root, 'cv');
     expect(cvNode).toBeDefined();
 
@@ -117,7 +116,6 @@ describe('skill-group-tree', () => {
     expect(semNode).toBeDefined();
     expect(semNode?.skills.map((s) => s.name)).toEqual(['cv_semaphore-ops']);
 
-    // category takes precedence over relative folder path and tags are ignored
     const explicitCatNode = findGroupNode(root, 'explicit-cat');
     expect(explicitCatNode).toBeDefined();
     expect(explicitCatNode?.skills.map((s) => s.name)).toEqual(['custom-tool']);

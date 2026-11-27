@@ -18,7 +18,7 @@ import {
   ISessionSkillCatalog,
   ISkillDiscovery,
   ITelemetryService,
-  IWorkspaceService,
+  IProjectService,
   InMemorySkillCatalog,
   isUserActivatableSkillType,
   reloadOnStale,
@@ -34,10 +34,10 @@ import {
   type SkillDefinition,
   type ExtraSkillDirsConfig,
   type MergeAllAvailableSkillsConfig,
-  IAgentProfileService,
+  IAgentLoopService,
 } from '@moonshot-ai/agent-core-v2';
 import { join } from 'node:path';
-import type { ContentPart } from '@moonshot-ai/agent-core-v2/human/llm/message';
+import type { ContentPart } from '@moonshot-ai/core/llm/message';
 import { z } from 'zod';
 
 import { errEnvelope, okEnvelope } from '../envelope';
@@ -167,7 +167,7 @@ export function registerSkillsRoutes(app: SkillsRouteHost, core: Scope): void {
     },
     async (req, reply) => {
       const { workspace_id } = req.params;
-      const ws = await core.accessor.get(IWorkspaceService).get(workspace_id);
+      const ws = await core.accessor.get(IProjectService).get(workspace_id);
       if (ws === undefined) {
         reply.send(
           errEnvelope(
@@ -293,7 +293,7 @@ export function registerSkillsRoutes(app: SkillsRouteHost, core: Scope): void {
                 {
                   telemetry,
                   providerType: mainAgent.accessor
-                    .get(IAgentProfileService)
+                    .get(IAgentLoopService)
                     .getModelProviderType(),
                   resolveOriginalsTarget: environmentMedia.resolveOriginalsTarget ?? (async () => ({
                     dir: sessionMediaOriginalsDir(sessionDir),

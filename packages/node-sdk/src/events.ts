@@ -26,6 +26,7 @@ export type {
   TurnStepCompletedEvent,
   TurnStepRetryingEvent,
   TurnStepInterruptedEvent,
+  TurnStepStreamResetEvent,
   TurnEndReason,
 } from '@moonshot-ai/agent-core-v2/agent/loop/turnEvents';
 export type { TurnEndedEvent } from '@moonshot-ai/agent-core-v2/agent/loop/turnOps';
@@ -40,10 +41,12 @@ export type { HookResultEvent } from '@moonshot-ai/agent-core-v2/features/extern
 export type {
   ToolCallStartedEvent,
   ToolCallDeltaEvent,
-  ToolProgressEvent,
+  ToolUpdatedEvent,
 } from '@moonshot-ai/agent-core-v2/agent/toolExecutor/toolExecutorEvents';
-
-export type { ToolUpdate } from '@moonshot-ai/agent-core-v2/tool/toolContract';
+export type {
+  AutoReviewCompletedEvent,
+  AutoReviewStartedEvent,
+} from '@moonshot-ai/agent-core-v2/features/autoReview/autoReviewEvents';
 export type { McpOAuthAuthorizationUrlUpdateData } from '@moonshot-ai/agent-core-v2/agent/mcp/tools/auth';
 
 export type { ToolCallRequest, ToolCallResponse } from '#/interaction';
@@ -57,7 +60,8 @@ export type {
   McpServerStatusPayload,
 } from '@moonshot-ai/agent-core-v2/agent/mcp/mcpEvents';
 
-export type { ApprovalRequest, ApprovalScope } from '#/interaction';
+export { formatApprovalReviewTitle } from '#/interaction';
+export type { ApprovalRequest, ApprovalReviewDetail, ApprovalScope } from '#/interaction';
 export type { ApprovalDecision, ApprovalResponse } from '#/interaction';
 
 export type { ToolInputDisplay } from '@moonshot-ai/agent-core-v2/tool/toolInputDisplay';

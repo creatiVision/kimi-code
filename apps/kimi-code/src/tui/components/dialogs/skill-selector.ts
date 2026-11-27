@@ -197,7 +197,6 @@ export class SkillSelectorComponent extends Container implements Focusable {
       return;
     }
 
-    // Handle left/right arrow keys for pagination (P2: Implement advertised left/right paging keys)
     if (matchesKey(data, Key.left)) {
       this.list.pageUp();
       return;
@@ -296,7 +295,6 @@ export class SkillSelectorComponent extends Container implements Focusable {
 
     lines.push('');
 
-    // Footer preview for currently selected item
     const selected = this.list.selected();
     if (selected !== undefined) {
       const selectedType = selected.kind === 'group' ? 'Group' : 'Skill';

@@ -92,7 +92,6 @@ export function buildSkillGroupTree(
   const topLevelNodes = Array.from(topLevelPaths)
     .map((tp) => buildNode(tp))
     .sort((a, b) => {
-      // Put 'Uncategorized' at the end of top-level list
       if (a.path === 'Uncategorized') return 1;
       if (b.path === 'Uncategorized') return -1;
       return a.label.localeCompare(b.label);
@@ -130,7 +129,6 @@ function resolveGroupPathsForSkill(
   skill: SkillSummary,
   skillRoots: readonly string[] = [],
 ): readonly string[] {
-  // Precedence Rule 1: Explicit frontmatter `groups`
   if (Array.isArray(skill.groups) && skill.groups.length > 0) {
     const groups: string[] = [];
     for (const rawGroup of skill.groups) {
@@ -145,7 +143,6 @@ function resolveGroupPathsForSkill(
     }
   }
 
-  // Precedence Rule 2: Explicit `category` or `categories`
   const categoryCandidates: string[] = [];
   if (typeof skill.category === 'string' && skill.category.trim() !== '') {
     categoryCandidates.push(skill.category.trim());
@@ -170,7 +167,6 @@ function resolveGroupPathsForSkill(
     }
   }
 
-  // Precedence Rule 3: Relative parent folder derivation
   const folderFallback = deriveFolderGroup(skill.path, skillRoots, skill.name);
   if (folderFallback !== undefined) {
     const clean = cleanGroupPath(folderFallback);
@@ -179,7 +175,6 @@ function resolveGroupPathsForSkill(
     }
   }
 
-  // Precedence Rule 4: Final fallback to Uncategorized
   return ['Uncategorized'];
 }
 
