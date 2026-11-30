@@ -1,4 +1,6 @@
+import { realpathSync } from 'node:fs';
 import { isAbsolute, relative } from 'node:path';
+
 import { Disposable, MutableDisposable, type IDisposable } from '#/_base/di/lifecycle';
 import { ref, type LiveRef } from '#/_base/di/instantiation';
 import { IProjectService } from '#/app/project/project';
@@ -34,7 +36,7 @@ import {
   ISessionIndex,
   ISessionIndexMirror,
   PARENT_SESSION_ID_KEY,
-  isSafeSessionId,
+  isContainmentSafeSessionId,
   type SessionCountQuery,
   type SessionIndexStatus,
   type SessionIndexState,
@@ -420,37 +422,53 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
   }
 
   async get(id: string): Promise<SessionSummary | undefined> {
-    if (!isSafeSessionId(id)) return undefined;
-    return this.withReadModel(
+    if (!isContainmentSafeSessionId(id)) return undefined;
+    const summary = await this.withReadModel(
       (generation) => this.getFromReadModel(generation, id),
       () => this.getLegacy(id),
     );
+    if (summary !== undefined && !this.isSafeBucketId(summary.workspaceId)) {
+      return undefined;
+    }
+    return summary;
   }
 
   async listRecent(query: SessionListQuery): Promise<Page<SessionSummary>> {
+    let effectiveQuery = query;
+    if (query.workspaceIds !== undefined) {
+      const safeWorkspaceIds = query.workspaceIds.filter((id) => this.isSafeBucketId(id));
+      if (safeWorkspaceIds.length === 0) return { items: [] };
+      effectiveQuery = { ...query, workspaceIds: safeWorkspaceIds };
+    }
     return this.withReadModel(
       async (generation) => {
-        const page = await this.listRecentFromReadModel(generation, query);
-        if (page.items.length === 0 && query.workspaceIds !== undefined) {
-          const cursorId = query.before ?? query.after;
+        const page = await this.listRecentFromReadModel(generation, effectiveQuery);
+        if (page.items.length === 0 && effectiveQuery.workspaceIds !== undefined) {
+          const cursorId = effectiveQuery.before ?? effectiveQuery.after;
           if (cursorId !== undefined) {
-            if (!isSafeSessionId(cursorId)) return page;
+            if (!isContainmentSafeSessionId(cursorId)) return page;
             const cursor = await this.get(cursorId);
             if (cursor === undefined) return page;
           }
-          const legacy = await this.listLegacy(query);
+          const legacy = await this.listLegacy(effectiveQuery);
           if (legacy.items.length > 0) return legacy;
         }
         return page;
       },
-      () => this.listLegacy(query),
+      () => this.listLegacy(effectiveQuery),
     );
   }
 
   async count(query: SessionCountQuery): Promise<number> {
+    let effectiveQuery = query;
+    if (query.workspaceIds !== undefined) {
+      const safeWorkspaceIds = query.workspaceIds.filter((id) => this.isSafeBucketId(id));
+      if (safeWorkspaceIds.length === 0) return 0;
+      effectiveQuery = { ...query, workspaceIds: safeWorkspaceIds };
+    }
     return this.withReadModel(
-      (generation) => this.countFromReadModel(generation, query),
-      () => this.countLegacy(query),
+      (generation) => this.countFromReadModel(generation, effectiveQuery),
+      () => this.countLegacy(effectiveQuery),
     );
   }
 
@@ -686,7 +704,7 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
   > {
     const id = query.before ?? query.after;
     if (id === undefined) return { filter: {}, bounds: {} };
-    if (!isSafeSessionId(id)) return undefined;
+    if (!isContainmentSafeSessionId(id)) return undefined;
     let u: number | undefined;
     const storedValue: unknown = await this.queryStore.get(sessionCollection(generation), id);
     const storedUpdatedAt =
@@ -762,7 +780,7 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
 
   private async listLegacy(query: SessionListQuery): Promise<Page<SessionSummary>> {
     if (query.sessionId !== undefined) {
-      if (!isSafeSessionId(query.sessionId)) return { items: [] };
+      if (!isContainmentSafeSessionId(query.sessionId)) return { items: [] };
       const summary = await this.getLegacy(query.sessionId);
       const items =
         summary !== undefined && (!summary.archived || query.includeArchived === true)
@@ -812,7 +830,7 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
   }
 
   private async getLegacy(id: string): Promise<SessionSummary | undefined> {
-    if (!isSafeSessionId(id)) return undefined;
+    if (!isContainmentSafeSessionId(id)) return undefined;
     const primaryByWorkspace = await this.primaryByWorkspace();
     const hinted = await this.workspaceHintFor(id);
     if (hinted !== undefined && this.isSafeBucketId(hinted)) {
@@ -826,7 +844,7 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
       if (summary !== undefined) return summary;
     }
     for (const workspaceId of await listProjectIds(this.storage, this.sessionsScope)) {
-      if (workspaceId === hinted) continue;
+      if (workspaceId === hinted || !this.isSafeBucketId(workspaceId)) continue;
       const summary = await readSessionSummary(
         this.docs,
         this.sessionsScope,
@@ -891,21 +909,25 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
   private async collectAuthoritative(
     workspaceIds: readonly string[] | undefined,
   ): Promise<SessionSummary[]> {
-    const primaryByWorkspace = await this.primaryByWorkspace();
     const safeWorkspaceIds =
       workspaceIds === undefined ? undefined : workspaceIds.filter((id) => this.isSafeBucketId(id));
     if (workspaceIds !== undefined && safeWorkspaceIds!.length === 0) {
       return [];
     }
+    const primaryByWorkspace = await this.primaryByWorkspace();
     let collected: SessionSummary[];
     if (this.readModelEnabled()) {
       const { summaries } = await this.projector.sharedScanForRead();
       collected =
         safeWorkspaceIds === undefined
-          ? summaries
+          ? summaries.filter((summary) => this.isSafeBucketId(summary.workspaceId))
           : summaries.filter((summary) => safeWorkspaceIds.includes(summary.workspaceId));
     } else {
-      const knownIds = new Set(await listProjectIds(this.storage, this.sessionsScope));
+      const knownIds = new Set(
+        (await listProjectIds(this.storage, this.sessionsScope)).filter((id) =>
+          this.isSafeBucketId(id),
+        ),
+      );
       const ids =
         safeWorkspaceIds === undefined
           ? [...knownIds]
@@ -944,6 +966,14 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
       if (target === undefined) return false;
       const rel = relative(root, target);
       if (rel.startsWith('..') || isAbsolute(rel) || rel !== id) return false;
+      try {
+        const realRoot = realpathSync(root);
+        const realTarget = realpathSync(target);
+        const realRel = relative(realRoot, realTarget);
+        if (realRel.startsWith('..') || isAbsolute(realRel) || realRel !== id) return false;
+      } catch {
+        return true;
+      }
     }
     return true;
   }

@@ -24,6 +24,7 @@ import { IProjectPersistence } from '#/app/project/projectPersistence';
 import {
   ISessionIndex,
   ISessionIndexMirror,
+  isContainmentSafeSessionId,
   isSafeSessionId,
   type SessionSummary,
 } from '#/app/sessionIndex/sessionIndex';
@@ -1019,7 +1020,7 @@ describe('FileSessionIndex (read model)', () => {
     expect(page.items.find((s) => s.id === 'b')).toBeUndefined();
   });
 
-  it('validates safe session ids', () => {
+  it('validates safe and containment-safe session ids', () => {
     expect(isSafeSessionId('session-123')).toBe(true);
     expect(isSafeSessionId('')).toBe(false);
     expect(isSafeSessionId('.')).toBe(false);
@@ -1027,6 +1028,37 @@ describe('FileSessionIndex (read model)', () => {
     expect(isSafeSessionId('a/b')).toBe(false);
     expect(isSafeSessionId('a\\b')).toBe(false);
     expect(isSafeSessionId('a\0b')).toBe(false);
+
+    expect(isContainmentSafeSessionId('session-123')).toBe(true);
+    expect(isContainmentSafeSessionId('team/run')).toBe(true);
+    expect(isContainmentSafeSessionId('')).toBe(false);
+    expect(isContainmentSafeSessionId('/abs')).toBe(false);
+    expect(isContainmentSafeSessionId('a/')).toBe(false);
+    expect(isContainmentSafeSessionId('a/../b')).toBe(false);
+    expect(isContainmentSafeSessionId('..')).toBe(false);
+    expect(isContainmentSafeSessionId('a\\b')).toBe(false);
+    expect(isContainmentSafeSessionId('a\0b')).toBe(false);
+  });
+
+  it('keeps containment-safe legacy nested session ids readable and rejects symlink buckets', async () => {
+    await seedSession('team/run', { createdAt: 1, updatedAt: 2 });
+    const outsideDir = join(homeDir, 'outside-bucket');
+    const outsideSessionMeta = join(outsideDir, 'escaped', 'session-meta');
+    await fsp.mkdir(outsideSessionMeta, { recursive: true });
+    await fsp.writeFile(
+      join(outsideSessionMeta, 'state.json'),
+      JSON.stringify({ workDir: '/tmp', createdAt: 1, updatedAt: 2 }),
+    );
+    await fsp.symlink(outsideDir, join(homeDir, 'sessions', 'symlink-escape'));
+
+    const store = build();
+    await store.prepare();
+
+    const nested = await store.get('team/run');
+    expect(nested?.id).toBe('team/run');
+
+    const escapedPage = await store.listRecent({ workspaceIds: ['symlink-escape'] });
+    expect(escapedPage.items).toEqual([]);
   });
 
   it('rejects path traversal in cursor id and session id queries', async () => {

@@ -83,3 +83,10 @@ export function isSafeSessionId(id: string): boolean {
     !id.includes('\0')
   );
 }
+
+export function isContainmentSafeSessionId(id: string): boolean {
+  if (!id || id.includes('\0') || id.includes('\\') || id.startsWith('/') || id.endsWith('/')) {
+    return false;
+  }
+  return id.split('/').every((segment) => segment.length > 0 && segment !== '.' && segment !== '..');
+}

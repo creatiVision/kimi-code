@@ -59,6 +59,7 @@ import { CHILD_SESSION_KIND,
   ISessionIndex,
   ISessionIndexMirror,
   PARENT_SESSION_ID_KEY,
+  isContainmentSafeSessionId,
   isSafeSessionId,
 } from '#/app/sessionIndex/sessionIndex';
 import { buildSessionSummary } from '#/app/sessionIndex/sessionIndexSource';
@@ -253,7 +254,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
 
   async create(opts: CreateSessionOptions): Promise<ISessionScopeHandle> {
     if (opts.sessionId !== undefined && !isSafeSessionId(opts.sessionId)) {
-      throw new Error2(ErrorCodes.REQUEST_INVALID, `Invalid session id "${opts.sessionId}"`);
+      throw new Error2(ErrorCodes.SESSION_ID_INVALID, `Invalid session id "${opts.sessionId}"`);
     }
     const sessionId = opts.sessionId ?? createSessionId();
     const environment = sessionEnvironment(opts.environmentId, opts.environmentCwd);
@@ -1148,11 +1149,11 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
 
   async fork(opts: ForkSessionOptions): Promise<SessionMeta> {
     const sourceId = opts.sourceSessionId;
-    if (!isSafeSessionId(sourceId)) {
-      throw new Error2(ErrorCodes.REQUEST_INVALID, `Invalid session id "${sourceId}"`);
+    if (!isContainmentSafeSessionId(sourceId)) {
+      throw new Error2(ErrorCodes.SESSION_ID_INVALID, `Invalid session id "${sourceId}"`);
     }
     if (opts.newSessionId !== undefined && !isSafeSessionId(opts.newSessionId)) {
-      throw new Error2(ErrorCodes.REQUEST_INVALID, `Invalid session id "${opts.newSessionId}"`);
+      throw new Error2(ErrorCodes.SESSION_ID_INVALID, `Invalid session id "${opts.newSessionId}"`);
     }
 
     const sourceHandle = this.sessions.get(sourceId);

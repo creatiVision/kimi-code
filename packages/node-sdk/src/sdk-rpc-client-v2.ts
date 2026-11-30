@@ -157,6 +157,7 @@ import {
   drainQueryStoreDisposals,
   drainSessionIndexMirror,
   ensureKimiHome,
+  isContainmentSafeSessionId,
   isSafeSessionId,
   ensureMainAgent,
   getOrRestoreAgent,
@@ -1688,7 +1689,7 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
     if (input.id !== undefined) {
       if (!isSafeSessionId(input.id)) {
         throw new KimiError(
-          ErrorCodes.REQUEST_INVALID,
+          ErrorCodes.SESSION_ID_INVALID,
           `Invalid session id "${input.id}"`,
         );
       }
@@ -1786,12 +1787,12 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
    * identical results.
    */
   override async forkSession(input: ForkSessionInput): Promise<SessionSummary> {
-    if (!isSafeSessionId(input.id)) {
+    if (!isContainmentSafeSessionId(input.id)) {
       throw SDKRpcClientV2.sessionNotFound(input.id);
     }
     if (input.forkId !== undefined && !isSafeSessionId(input.forkId)) {
       throw new KimiError(
-        ErrorCodes.REQUEST_INVALID,
+        ErrorCodes.SESSION_ID_INVALID,
         `Invalid session id "${input.forkId}"`,
       );
     }
