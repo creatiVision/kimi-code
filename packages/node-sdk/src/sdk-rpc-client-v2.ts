@@ -273,7 +273,7 @@ import { KimiAuthFacade } from '#/auth';
 import { ensureConfigFile, HookDefSchema } from '#/config/index';
 import type { AgentContextData } from '#/context';
 import { ErrorCodes, isKimiErrorCode, KimiError, type KimiErrorCode } from '#/errors';
-import type { ExperimentalFeatureState } from '#/flag';
+import type { BetaMasterSwitchState, ExperimentalFeatureState } from '#/flag';
 import { KimiHarness } from '#/kimi-harness';
 import type { BeginGlobalMcpServerAuthResult } from '#/mcp';
 import { noopTelemetryClient } from '#/telemetry';
@@ -283,6 +283,7 @@ import {
   type ActivateSkillRpcInput,
   type ConfigSectionChange,
   type ImportContextRpcInput,
+  type MoveSessionRpcInput,
   type ReconnectMcpServerRpcInput,
   type ReloadSessionRpcInput,
   type RunCommandRpcInput,
@@ -560,7 +561,10 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
         return undefined;
       });
     this.klient = createKlient({ scope: app });
-    this.configReady = app.accessor.get(IConfigService).ready;
+    this.configReady = Promise.all([
+      app.accessor.get(IConfigService).ready,
+      app.accessor.get(IFlagService).ready,
+    ]).then(() => {});
     this.installEngineTelemetry(options.telemetry);
     this.modelReady = Promise.all([
       this.configReady,
@@ -685,6 +689,10 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
 
   override async getExperimentalFeatures(): Promise<readonly ExperimentalFeatureState[]> {
     return this.klient.global.flags.list();
+  }
+
+  override async getExperimentalBetaState(): Promise<BetaMasterSwitchState> {
+    return this.klient.global.flags.betaState();
   }
 
   /**
@@ -1981,6 +1989,22 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
       await main
         ?.accessor.get(IAgentChangeNotifierService)
         .notifyAllChanges({ previousSubagentNames: reloadGuard?.previousSubagentNames });
+      this.wireSession(handle);
+      return this.resumedSessionSummary(handle);
+    });
+  }
+
+  override async moveSession(input: MoveSessionRpcInput): Promise<ResumedSessionSummary> {
+    const sessionId = input.sessionId;
+    const workDir = normalizeRequiredWorkDir('moveSession', input.workDir);
+    return this.runSessionAccess(sessionId, async () => {
+      await this.configReady;
+      const handle = await withKimiErrors(
+        this.engineAccessor.get(ISessionManager).move({
+          sessionId,
+          workDir,
+        }),
+      );
       this.wireSession(handle);
       return this.resumedSessionSummary(handle);
     });

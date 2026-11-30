@@ -270,7 +270,6 @@ export const BUILTIN_SLASH_COMMANDS = [
     aliases: [],
     description: 'Open, create, or delete worktrees of this repository',
     priority: 80,
-    experimentalFlag: 'worktree',
   },
   {
     name: 'tasks',
@@ -303,9 +302,9 @@ export const BUILTIN_SLASH_COMMANDS = [
     completeArgs: addDirArgumentCompletions,
   },
   {
-    name: 'experiments',
-    aliases: ['experimental'],
-    description: 'Manage experimental features',
+    name: 'lab',
+    aliases: ['experiments', 'experimental'],
+    description: 'Open Lab to manage Beta and Experimental features',
     priority: 60,
     availability: 'idle-only',
   },

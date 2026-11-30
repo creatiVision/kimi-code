@@ -2,7 +2,7 @@ import { TuiAltScreen, type Component, type Focusable } from '@moonshot-ai/pi-tu
 import type { DeviceAuthorization } from '@moonshot-ai/kimi-code-oauth';
 import type { ReverseRpcModalOwner } from '../reverse-rpc/modal-coordinator';
 
-import type { KimiHarness, Session, ThinkingEffort } from '@moonshot-ai/kimi-code-sdk';
+import type { KimiHarness, Session, SkillSummary, ThinkingEffort } from '@moonshot-ai/kimi-code-sdk';
 
 import type { ColorToken, ThemeName } from '#/tui/theme';
 
@@ -57,7 +57,6 @@ import {
 } from './registry';
 import { handleReloadCommand, handleReloadTuiCommand } from './reload';
 import { isUserActivatableSkill, type SkillListSession } from './skills';
-import type { SkillSummary } from '@moonshot-ai/kimi-code-sdk';
 import { runSkillSelector } from './prompts';
 import {
   canRestoreSubmittedInput,
@@ -146,8 +145,7 @@ export interface SlashCommandHost {
   waitForSessionAssembly(): Promise<void>;
   readonly sessionReplacementInFlight: boolean;
   switchToSession(session: Session, message: string): Promise<void>;
-  reloadCurrentSessionView(session: Session, message: string): Promise<void>;
-  refreshWorkLocation(): Promise<void>;
+  reloadCurrentSessionView(session: Session, message?: string): Promise<void>;
   beginSessionRequest(): void;
   failSessionRequest(message: string): void;
   sendQueuedMessage(session: Session, item: QueuedMessage): void;
@@ -412,7 +410,7 @@ async function handleBuiltInSlashCommand(
     case 'add-dir':
       await handleAddDirCommand(host, args);
       return;
-    case 'experiments':
+    case 'lab':
       await showExperimentsPanel(host);
       return;
     case 'reload':
