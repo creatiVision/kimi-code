@@ -160,7 +160,6 @@ import {
   drainSessionIndexMirror,
   ensureKimiHome,
   isContainmentSafeSessionId,
-  isSafeSessionId,
   ensureMainAgent,
   getOrRestoreAgent,
   reloadOnStale,
@@ -1806,7 +1805,7 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
       throw new KimiError(ErrorCodes.REQUEST_INVALID, 'createSession environmentCwd requires environmentId');
     }
     if (input.id !== undefined) {
-      if (!isSafeSessionId(input.id)) {
+      if (!isContainmentSafeSessionId(input.id)) {
         throw new KimiError(
           ErrorCodes.SESSION_ID_INVALID,
           `Invalid session id "${input.id}"`,
@@ -1909,7 +1908,7 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
     if (!isContainmentSafeSessionId(input.id)) {
       throw SDKRpcClientV2.sessionNotFound(input.id);
     }
-    if (input.forkId !== undefined && !isSafeSessionId(input.forkId)) {
+    if (input.forkId !== undefined && !isContainmentSafeSessionId(input.forkId)) {
       throw new KimiError(
         ErrorCodes.SESSION_ID_INVALID,
         `Invalid session id "${input.forkId}"`,
