@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
-import { log } from '@moonshot-ai/kimi-code-sdk';
+
+import { log } from '@moonshot-ai/kimi-code-sdk/lite';
 
 import { resolveForkUpdateScript } from '#/cli/update/fork-updater';
 import {
@@ -60,7 +61,7 @@ export async function runUpdateDownloadCommand(
   version: string,
   manual: boolean = false,
   intent: InstallIntent = 'upgrade',
-  channel: UpdateChannel = 'stable',
+  channel: UpdateChannel = 'latest',
 ): Promise<number> {
   const forkScript = resolveForkUpdateScript();
   if (forkScript !== undefined) {
