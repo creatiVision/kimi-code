@@ -53,6 +53,8 @@ export interface SkillSummary {
   readonly collection?: string;
   readonly groups?: readonly string[];
   readonly tags?: readonly string[];
+  /** Set when the skill reads what the user types after its name; empty when it does not name the parts. */
+  readonly argumentNames?: readonly string[];
 }
 
 export interface SkillRoot {
@@ -108,6 +110,22 @@ export function isSupportedSkillType(type: string | undefined): boolean {
   return isUserActivatableSkillType(type) || type === 'reference';
 }
 
+export function skillArgumentNames(metadata: SkillMetadata): readonly string[] {
+  const value = metadata.arguments;
+  const isValidName = (name: string): boolean =>
+    name.trim() !== '' && !/^\d+$/.test(name);
+  if (typeof value === 'string') return value.split(/\s+/).filter(isValidName);
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string' && isValidName(item));
+}
+
+const ARGUMENT_PLACEHOLDER = /\$(?:ARGUMENTS|\d+(?!\w))/;
+
+function summarizeArguments(skill: SkillDefinition): readonly string[] | undefined {
+  const names = skillArgumentNames(skill.metadata);
+  return names.length > 0 || ARGUMENT_PLACEHOLDER.test(skill.content) ? names : undefined;
+}
+
 export function summarizeSkill(skill: SkillDefinition): SkillSummary {
   return {
     name: skill.name,
@@ -129,5 +147,6 @@ export function summarizeSkill(skill: SkillDefinition): SkillSummary {
     collection: typeof skill.metadata.collection === 'string' && skill.metadata.collection.trim() !== '' ? skill.metadata.collection.trim() : undefined,
     groups: Array.isArray(skill.metadata.groups) ? skill.metadata.groups.filter((g): g is string => typeof g === 'string' && g.trim() !== '') : undefined,
     tags: Array.isArray(skill.metadata.tags) ? skill.metadata.tags.filter((t): t is string => typeof t === 'string' && t.trim() !== '') : undefined,
+    argumentNames: summarizeArguments(skill),
   };
 }

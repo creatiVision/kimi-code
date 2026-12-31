@@ -18,6 +18,13 @@ export const orders: readonly (readonly [Side, Side])[] = [
   ['reference', 'candidate'],
 ];
 
+export function checkBudget(values: readonly number[], limit: number) {
+  if (values.length !== orders.length) throw new Error(`Expected ${orders.length} measurements, received ${values.length}`);
+  if (![limit, ...values].every(value => Number.isFinite(value) && value > 0)) throw new Error('Expected positive, finite durations');
+  const over = values.filter(ms => ms >= limit).length;
+  return { value: median(values), over, stalls: values.filter(ms => ms >= 1_000).length, exceeded: over >= 3 };
+}
+
 export function compare(pairs: readonly Pair[], limit: Limit) {
   if (pairs.length !== orders.length) throw new Error(`Incomplete comparison: expected ${orders.length} pairs, received ${pairs.length}`);
   const rows = pairs.map(({ reference, candidate }) => {
@@ -35,6 +42,13 @@ export function compare(pairs: readonly Pair[], limit: Limit) {
     hits,
     suspect: hits >= 3,
   };
+}
+
+/** Compares counts by their difference alone. Most versions have none, and nothing is a multiple of zero. */
+export function compareCounts(pairs: readonly Pair[], extra: number) {
+  if (pairs.length !== orders.length) throw new Error(`Incomplete comparison: expected ${orders.length} pairs, received ${pairs.length}`);
+  const hits = pairs.filter(({ reference, candidate }) => candidate - reference >= extra).length;
+  return { hits, suspect: hits >= 3 };
 }
 
 export interface Keystroke {

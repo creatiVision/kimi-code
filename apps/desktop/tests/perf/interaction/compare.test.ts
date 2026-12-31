@@ -1,8 +1,15 @@
 import { expect, it } from 'vitest';
 
-import { compare, feedbackTimes } from './compare';
+import { checkBudget, compare, compareCounts, feedbackTimes } from './compare';
 
 const limit = { extraMs: 150, ratio: 1.5 };
+
+it('retains isolated stalls and flags three slow recoveries even without a usable reference', () => {
+  expect(checkBudget([100, 120, 500, 1_000], 500)).toEqual({ value: 310, over: 2, stalls: 1, exceeded: false });
+  expect(checkBudget([100, 500, 510, 600], 500)).toEqual({ value: 505, over: 3, stalls: 0, exceeded: true });
+  expect(() => checkBudget([30, 20, 40], 500)).toThrow('Expected 4 measurements');
+  expect(() => checkBudget([30, 20, 40, NaN], 500)).toThrow('finite');
+});
 
 it('requires the relative and absolute slowdowns in the same three pairs', () => {
   const slow = { reference: 150, candidate: 400 };
@@ -17,6 +24,13 @@ it('keeps one stall out of the regression count without discarding the pair', ()
   expect(compare(samples, limit)).toMatchObject({ hits: 1, candidate: 152.5, suspect: false });
   expect(() => compare(samples.slice(1), limit)).toThrow('Incomplete comparison');
   expect(() => compare([...samples.slice(1), { reference: 0, candidate: 145 }], limit)).toThrow('positive');
+});
+
+it('reports pauses that three pairs have and the reference has not', () => {
+  const pairs = (...candidates: number[]) => candidates.map(candidate => ({ reference: 0, candidate }));
+  expect(compareCounts(pairs(160, 30, 0, 45), 30)).toEqual({ hits: 3, suspect: true });
+  expect(compareCounts(pairs(160, 29, 2, 45), 30)).toEqual({ hits: 2, suspect: false });
+  expect(() => compareCounts(pairs(160, 160, 160), 30)).toThrow('Incomplete comparison');
 });
 
 it('distinguishes driver backlog, delivery and rendering even when two keys first appear in one frame', () => {

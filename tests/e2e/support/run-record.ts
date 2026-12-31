@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import type { DesktopCleanup } from './windows-desktop';
 import type { Metric } from './metrics';
 import { evidenceText, failureEvidence, type FailureEvidence } from './failure-evidence';
@@ -141,6 +143,17 @@ export interface RecordRequest {
 }
 
 export interface RecordFailure {
+  readonly hold?: {
+    readonly name: string;
+    readonly beforeUnit?: number;
+    readonly requestIndex?: number;
+    readonly timeoutMs: number;
+    readonly waitStartedMs: number;
+    readonly timedOutMs: number;
+    readonly reachedMs?: number;
+    readonly teardownStartedMs: number;
+    readonly observedMs: number;
+  };
   readonly step: number | null;
   readonly message: string;
   readonly expected: string | null;
@@ -154,8 +167,10 @@ type CleanupSample = DesktopCleanup['samples'][number] & { readonly driverStep?:
 type CleanupRecord = Omit<DesktopCleanup, 'samples'> & { readonly samples: readonly CleanupSample[] };
 
 export interface RunRecord {
+  readonly firstSend?: RecordData['firstSend'];
   readonly schema: typeof RECORD_SCHEMA;
   readonly diagnosis?: FailureEvidence;
+  readonly tuiApproval?: { readonly step: number; readonly firstFrame: number; readonly inLastFrame: boolean };
   readonly calls?: RecordData['calls'];
   readonly checks?: RecordData['checks'];
   readonly cleanupError?: 'home' | 'services';
@@ -167,6 +182,7 @@ export interface RunRecord {
   readonly setup: Readonly<Record<string, unknown>> | null;
   readonly disk: readonly DiskChange[] | null;
   readonly desktopShutdown?: RecordData['desktopShutdown'];
+  readonly desktopCommands?: number;
   readonly desktopCleanup?: CleanupRecord;
   readonly closing: { readonly ran: boolean; readonly problems: readonly string[] } | null;
   readonly failure: RecordFailure | null;
@@ -215,6 +231,11 @@ export function plain(text: string): string {
 
 export function caseId(file: string, title: string): string {
   return `${file.startsWith('scenarios/') ? file.slice('scenarios/'.length) : file} › ${title}`;
+}
+
+export function recordStem(project: string, id: string, repeat: number, retry: number, rerun: boolean): string {
+  const hash = createHash('sha256').update(`${project}\u0000${id}`).digest('hex').slice(0, 16);
+  return `${hash}-${repeat}-${retry}${rerun ? '-rerun' : ''}`;
 }
 
 function cellsOf(line: string): string[] {
@@ -317,6 +338,20 @@ function modelOf(data: RecordData | undefined, startTime: Date): RecordRequest[]
   }));
 }
 
+function timedOutHold(input: RecordInput): RecordFailure['hold'] {
+  const { data } = input;
+  if (!data?.holdTimeout || input.attempt.status !== 'failed' || input.errors.length !== 1) return undefined;
+  const hold = data.holdTimeout;
+  const start = input.startTime.getTime() - data.timeOrigin;
+  const ms = (at: number) => Math.round(at - start);
+  return {
+    name: hold.name, beforeUnit: hold.beforeUnit, requestIndex: hold.requestIndex, timeoutMs: hold.timeoutMs,
+    waitStartedMs: ms(hold.waitStartedAt), timedOutMs: ms(hold.timedOutAt),
+    reachedMs: hold.reachedAt === undefined ? undefined : ms(hold.reachedAt),
+    teardownStartedMs: ms(hold.teardownStartedAt), observedMs: ms(hold.observedAt),
+  };
+}
+
 function failureOf(input: RecordInput, steps: readonly RecordStep[], frame: MediaFile | null, logs: readonly { readonly name: string; readonly entries: readonly LogLine[] }[]): RecordFailure | null {
   if (!FAILED.has(input.attempt.status)) return null;
   const error = input.errors[0];
@@ -327,6 +362,7 @@ function failureOf(input: RecordInput, steps: readonly RecordStep[], frame: Medi
   const failed = lateFailure ? undefined : failedSteps.find((step) => step.error === message) ?? failedSteps.at(-1);
   return {
     step: failed?.index ?? null,
+    hold: !failed && !lateFailure ? timedOutHold(input) : undefined,
     message,
     expected: EXPECTED.exec(message)?.[1]?.trim() ?? null,
     actual: RECEIVED.exec(message)?.[1]?.trim() ?? null,
@@ -414,6 +450,7 @@ export function buildRecord(input: RecordInput): RunRecord {
     run: input.run,
     attempt: input.attempt,
     steps,
+    ...(data?.firstSend ? { firstSend: data.firstSend } : {}),
     ...(data?.calls ? { calls: data.calls } : {}),
     ...(data?.checks?.length ? { checks: data.checks } : {}),
     ...(input.cleanupError ? { cleanupError: input.cleanupError } : {}),
@@ -422,6 +459,7 @@ export function buildRecord(input: RecordInput): RunRecord {
     disk: data?.disk ?? null,
     closing: data?.closing ?? null,
     ...(data?.desktopShutdown ? { desktopShutdown: data.desktopShutdown } : {}),
+    ...(data?.desktopCommands ? { desktopCommands: data.desktopCommands } : {}),
     ...(data?.desktopCleanup ? { desktopCleanup: indexCleanup(data.desktopCleanup, reported) } : {}),
     failure: failureOf(input, steps, failureFrame, timelines),
     media: input.media,
@@ -448,6 +486,10 @@ export function recordProblems(record: RunRecord): string[] {
     if (step.endMs < step.startMs) problems.push(`step ${step.index} ends before it starts`);
   }
   if (record.attempt.status === 'passed') {
+    const commands = record.desktopCommands;
+    if (commands !== undefined && commands !== record.desktopShutdown?.flatMap(item => item.background ?? []).length) {
+      problems.push('Desktop background exit evidence is missing or duplicated');
+    }
     if (record.desktopCleanup) {
       for (const sample of record.desktopCleanup.samples) {
         if (sample.driverStep !== undefined && sample.step === undefined) problems.push(`Desktop action ${sample.driverStep} has no report step`);
@@ -461,6 +503,15 @@ export function recordProblems(record: RunRecord): string[] {
       if (shutdown.exitCode !== 0 || shutdown.exitMs === null) problems.push(`Desktop launch ${shutdown.launch} has no clean exit`);
       if (shutdown.context === 'rejected') problems.push(`Desktop launch ${shutdown.launch} reported a rejected close`);
       if (shutdown.context === 'pending' && shutdown.pipesReleasedMs === null) problems.push(`Desktop launch ${shutdown.launch} has no verified close or pipe release`);
+      for (const command of shutdown.background ?? []) {
+        const { pid, started, releasedAfterExitMs: released, verifiedAfterExitMs: verified } = command;
+        if (shutdown.context !== 'fulfilled' || shutdown.pipesReleasedMs !== null ||
+          !pid || !Number.isSafeInteger(pid) || pid < 1 || !started || started === '0' ||
+          command.exitCode !== 0 || released === null || verified === null ||
+          !Number.isFinite(released) || !Number.isFinite(verified) || released < 0 || verified < released) {
+          problems.push(`Desktop launch ${shutdown.launch} has an unverified background exit`);
+        }
+      }
     }
   }
   if (FAILED.has(record.attempt.status) && record.failure === null) problems.push('the attempt failed but the record has no failure');
@@ -519,7 +570,12 @@ export function renderMarkdown(record: RunRecord): string {
     const failed = record.steps.find((step) => step.index === failure.step);
     const label = diagnosis?.phase === 'unknown' ? '记录位置（未确认）' : '哪一步';
     const where = failed === undefined ? '没有明确步骤' : `${failed.index} ${failed.title}${failed.location === null ? '' : `（${failed.location}）`}`;
-    lines.push('', '## 失败', '', diagnosis?.phase === 'cleanup' ? '- 失败阶段：收尾之后的清理' : `- ${label}：${where}`);
+    lines.push('', '## 失败', '');
+    if (diagnosis?.phase === 'cleanup') lines.push('- 失败阶段：收尾之后的清理');
+    else if (diagnosis?.phase === 'model-wait' && failure.hold) {
+      const hold = failure.hold;
+      lines.push(`- 模型等待（从用例开始计）：${hold.waitStartedMs} 毫秒开始，${hold.timedOutMs} 毫秒超时，${hold.teardownStartedMs} 毫秒进入收尾，观察至 ${hold.observedMs} 毫秒。`);
+    } else lines.push(`- ${label}：${where}`);
     if (failure.expected !== null) lines.push(`- 期望：${failure.expected}`);
     if (failure.actual !== null) lines.push(`- 实际：${failure.actual}`);
     const message = failure.message.length > LONGEST_MESSAGE ? `${failure.message.slice(0, LONGEST_MESSAGE)}\n…（完整报错在 JSON 记录的 failure.message 里）` : failure.message;
@@ -535,6 +591,9 @@ export function renderMarkdown(record: RunRecord): string {
       `- 进程退出 ${ms(shutdown.exitMs)}，退出码 ${shutdown.exitCode ?? '—'}，信号 ${shutdown.signal ?? '—'}`,
       `- 子进程 close 事件 ${ms(shutdown.processCloseMs)}，兜底释放管道 ${ms(shutdown.pipesReleasedMs)}`,
       `- Playwright 关闭${context}`);
+    for (const command of shutdown.background ?? []) {
+      lines.push(`- 后台脚本 PID ${command.pid ?? '—'}，退出码 ${command.exitCode ?? '—'}。主进程退出后 ${ms(command.releasedAfterExitMs)} 解除等待，${ms(command.verifiedAfterExitMs)} 核实进程退出。`);
+    }
   }
   if (record.desktopCleanup) {
     const { home, pending, samples, firstFailure } = record.desktopCleanup;

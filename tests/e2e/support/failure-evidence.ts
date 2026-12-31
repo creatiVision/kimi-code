@@ -6,7 +6,7 @@ const verbs = new Set<string>(VERB_NAMES);
 const actionName = (action: string) => action.replace(/^(?:secondTerminal|secondClient)\./, '');
 const otherActions = new Set(['expect', 'launch', 'closing', 'workspace.write', 'workspace.expectFile', 'workspace.git', 'workspace.expectMissing', 'workspace.worktrees']);
 
-type Phase = 'launch' | 'closing' | 'cleanup' | 'action' | 'assertion' | 'target' | 'unseen' | 'related' | 'other' | 'overlap' | 'unknown';
+type Phase = 'launch' | 'closing' | 'cleanup' | 'action' | 'assertion' | 'target' | 'unseen' | 'related' | 'other' | 'overlap' | 'model-wait' | 'unknown';
 
 export interface FailureEvidence {
   readonly phase: Phase;
@@ -43,6 +43,7 @@ function binding(record: RunRecord): RecordStep | undefined {
 const checks: Record<CheckSource, string> = {
   model: '模型对账', service: '服务替身对账', network: '网络守卫', image: '粘贴图片核对',
   workspace: '工作区变化', cache: '缓存对账', process: '进程退出检查',
+  'web-page': 'Web 页面检查失败，服务退出码 0',
 };
 
 function callSignal(record: RunRecord, step: RecordStep): string | undefined {
@@ -65,6 +66,7 @@ function callSignal(record: RunRecord, step: RecordStep): string | undefined {
   if (call.observed === 'stopped') facts.push('已观察到停止');
   if (call.observed === 'reply-found') facts.push('回复匹配');
   if (call.observed === 'reply-missing') facts.push('未找到目标回复');
+  if (call.observed === 'reply-hidden') facts.push('目标回复在页面里但看不见');
   if (call.observed === 'reply-repeated') facts.push('目标回复重复');
   if (call.outcome === 'returned') facts.push('调用已返回');
   if (call.outcome === 'threw') facts.push('调用抛错');
@@ -111,6 +113,40 @@ function signalsOf(record: RunRecord): string[] {
   return [...signals];
 }
 
+function holdSignals(record: RunRecord): string[] | undefined {
+  const hold = record.failure?.hold;
+  if (!hold || record.failure?.step !== null || record.attempt.status !== 'failed' || record.problems.length) return undefined;
+  const { waitStartedMs, timedOutMs, teardownStartedMs, observedMs, reachedMs, requestIndex, beforeUnit } = hold;
+  if (![waitStartedMs, timedOutMs, teardownStartedMs, observedMs].every(Number.isFinite) ||
+      waitStartedMs > timedOutMs || timedOutMs > teardownStartedMs || teardownStartedMs > observedMs) return undefined;
+  const signals = [`等待 ${timedOutMs - waitStartedMs} 毫秒`];
+  if (beforeUnit !== undefined) {
+    if (!Number.isSafeInteger(beforeUnit) || beforeUnit < 0) return undefined;
+    signals.push(beforeUnit === 0 ? '预定在首个单元前暂停' : `预定在输出 ${beforeUnit} 个单元后暂停`);
+  }
+  if (requestIndex === undefined) {
+    return reachedMs === undefined ? [...signals, '截至记录时未见匹配的请求'] : undefined;
+  }
+  const request = record.model[requestIndex];
+  if (!request || request.index !== requestIndex || !Number.isFinite(request.receivedMs) || request.receivedMs > observedMs) return undefined;
+  const { settledMs } = request;
+  if (settledMs !== null && (!Number.isFinite(settledMs) || settledMs < request.receivedMs || settledMs > observedMs)) return undefined;
+  const delta = request.receivedMs - timedOutMs;
+  const received = delta > 0 ? `超时后 ${delta} 毫秒收到` : delta < 0 ? '超时前已收到' : '超时同一毫秒收到';
+  signals.push(`请求 #${requestIndex} 在${received}`);
+  if (reachedMs === undefined) {
+    signals.push('截至记录时未到达挂起点');
+  } else {
+    if (!Number.isFinite(reachedMs) || reachedMs < timedOutMs || reachedMs < request.receivedMs || reachedMs > (settledMs ?? observedMs)) return undefined;
+    signals.push(reachedMs === timedOutMs ? '与超时同一毫秒到达挂起点' : `超时后 ${reachedMs - timedOutMs} 毫秒到达挂起点`);
+  }
+  if (request.state === 'aborted' && settledMs !== null) {
+    if (settledMs === teardownStartedMs) signals.push('中止与开始收尾在同一毫秒，先后未确认');
+    else signals.push(settledMs > teardownStartedMs ? '收尾期间中止' : '收尾前中止');
+  }
+  return signals;
+}
+
 export function failureEvidence(record: RunRecord): FailureEvidence | undefined {
   if (record.attempt.status === 'passed' || record.attempt.status === 'skipped') return undefined;
   const target = targetOf(record);
@@ -124,6 +160,8 @@ export function failureEvidence(record: RunRecord): FailureEvidence | undefined 
     return { ...evidence, phase: 'cleanup' };
   }
   if (!step) {
+    const hold = holdSignals(record);
+    if (hold) return { ...evidence, phase: 'model-wait', signals: [...hold, ...evidence.signals] };
     const cleanup = record.desktopCleanup;
     const late = cleanup?.home === 'failed' || (cleanup?.home === 'removed' && cleanup.pending.length > 0);
     const onlyCleanup = late && record.closing?.ran && !record.closing.problems.length && !record.problems.length;
@@ -132,6 +170,10 @@ export function failureEvidence(record: RunRecord): FailureEvidence | undefined 
   const { action, index } = step;
   const progress = callSignal(record, step);
   if (progress) evidence.signals.push(progress);
+  const replay = record.tuiApproval;
+  if (action === 'approve' && replay?.step === index && record.case.surface === 'tui') {
+    evidence.signals.push(`TUI 录制中按 1 后第 ${replay.firstFrame} 帧出现与命令文字相符的批准行，末帧${replay.inLastFrame ? '仍可见' : '已不见'}`);
+  }
   const at = { ...evidence, step: index, action };
   if (action === 'launch') return { ...at, phase: 'launch' };
   if (action === 'closing') return { ...at, phase: record.closing?.ran ? 'closing' : 'unknown' };
@@ -165,6 +207,7 @@ export function evidenceText(evidence: FailureEvidence): string {
     launch: '启动阶段失败',
     closing: '正文通过，收尾核对失败',
     cleanup: '收尾之后的清理异常',
+    'model-wait': '等待模型挂起点超时',
     action: at,
     assertion: `第 ${step} 步断言失败`,
     target: at,
