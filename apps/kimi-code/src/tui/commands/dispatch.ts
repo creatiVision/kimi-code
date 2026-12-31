@@ -598,7 +598,10 @@ async function handleSkillCommand(
     if (targetSkill !== undefined) {
       const skillArgs =
         targetSkill.name === resolvedName || targetSkill.name === firstWord ? remainingArgs : '';
-      host.sendSkillActivation(session, targetSkill.name, skillArgs);
+      void host.sendInlineSkillUserInput(
+        `/${targetSkill.name}${skillArgs.length > 0 ? ` ${skillArgs}` : ''}`,
+        [{ skillName: targetSkill.name, args: skillArgs }],
+      );
       return;
     }
   }
@@ -613,6 +616,8 @@ async function handleSkillCommand(
       host.showError(slashBusyMessage('skill', busyCheck));
       return;
     }
-    host.sendSkillActivation(session, selectedSkill.name, '');
+    void host.sendInlineSkillUserInput(`/${selectedSkill.name}`, [
+      { skillName: selectedSkill.name, args: '' },
+    ]);
   }
 }

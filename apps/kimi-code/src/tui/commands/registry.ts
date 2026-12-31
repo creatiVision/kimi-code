@@ -276,7 +276,10 @@ export const BUILTIN_SLASH_COMMANDS = [
   {
     name: 'skill',
     aliases: ['skills'],
-    description: 'Select skill from hierarchical group selector',
+    description: {
+      en: 'Select skill from hierarchical group selector',
+      zh: '从分组选择器中选择技能',
+    },
     priority: 90,
     availability: 'idle-only',
   },
